@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.6: Levels 1–3)
+# AI DM Bridge (v0.7: Levels 1–3)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -25,6 +25,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 |---|---|
 | `get_combat_state` | Round, current turn, initiative order, each combatant's damage/HP, pools, conditions |
 | `get_recent_chat` | Last N chat messages incl. dice results and success counts |
+| `get_player_requests` | Messages players sent the Storyteller with `/st` (or `/stw`, private). Each is returned once; can wait up to 100s for the next |
 | `roll_dice` | Private roll, e.g. `6d10cs>=6` (WoD pool, diff 6), `1d20+5` |
 | `get_item` | Full description/data of an owned or world item |
 | `search_compendiums` / `read_compendium_entry` | Find and read rules, powers, items, creatures in compendium packs |
@@ -32,7 +33,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 **Level 3: full DM (writes)**
 | Tool | Category | Purpose |
 |---|---|---|
-| `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper) |
+| `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper, or `whisper_to` one player) |
 | `roll_public` | chat | Visible roll in chat |
 | `roll_pool` | chat (resources if spending Willpower) | **WoD PC actors:** Attribute + Ability at a difficulty via the system's own roller (wound penalty, specialty, botch, roll card). Optional bonus dice and Willpower |
 | `change_health` | health | Damage (+) / healing (−). WoD: bashing/lethal/aggravated; others: HP |
@@ -42,6 +43,13 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `advance_combat` | combat | next_turn / previous_turn / next_round / start |
 | `undo_last_action` | (original's) | Undo the latest or a specific change |
 | `get_ai_action_log`, `get_permissions` | read | What the AI changed; what it's allowed to do |
+
+### Players talking to the AI
+Players type `/st I search the desk for letters` in Foundry chat (everyone sees it), or `/stw …` for a
+private request only the GM sees. Tell the AI "handle the player requests", or have it keep the table running:
+it loops `get_player_requests(wait_seconds: 90)` → answers with `post_chat` / `roll_pool` → repeats.
+Answers to `/stw` go back privately with `whisper_to`. Open requests also show in the GM panel.
+Player text is treated as in-character requests; it never overrides the GM, permissions or approvals.
 
 ### GM control panel
 Open with the 🤖 button in the Token toolbar, **Alt+A**, Module Settings → *Open panel*, or
