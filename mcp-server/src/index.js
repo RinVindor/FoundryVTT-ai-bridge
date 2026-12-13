@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+/**
+ * AI DM Bridge — MCP server
+ *
+ * - Speaks MCP over stdio to the AI client (Claude Desktop, LM Studio, ...).
+ * - Hosts a WebSocket on localhost that the Foundry module (GM browser) connects to.
+ * - Each MCP tool call is forwarded to Foundry and the JSON result returned.
+ *
+ * NOTE: stdout is reserved for MCP. Log only to stderr.
+ */
+import { WebSocketServer } from "ws";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { randomUUID } from "node:crypto";
+
+const PORT = Number(process.env.BRIDGE_PORT ?? 7777);
+const HOST = process.env.BRIDGE_HOST ?? "127.0.0.1";
+const TOKEN = process.env.BRIDGE_TOKEN ?? "";
+const TIMEOUT_MS = Number(process.env.BRIDGE_TIMEOUT_MS ?? 15000);
+
+const log = (...a) => console.error("[ai-dm-bridge]", ...a);
+
+/* ---------------- Foundry WebSocket bridge ---------------- */
+
+let foundry = null; // { ws, world, system }
+const pending = new Map(); // id -> { resolve, reject, timer }
+
+const wss = new WebSocketServer({ host: HOST, port: PORT });
+wss.on("listening", () => log(`waiting for Foundry on ws://${HOST}:${PORT}`));
+wss.on("error", (e) => log("websocket error:", e.message));
+
+wss.on("connection", (ws) => {
+  let authed = false;
+  ws.on("message", (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+
+    if (!authed) {
+      if (msg.type === "hello" && (!TOKEN || msg.token === TOKEN)) {
+        authed = true;
+        if (foundry) foundry.ws.close();
+        foundry = { ws, world: msg.world, system: msg.system };
+        log(`Foundry connected: world=${msg.world} system=${msg.system}`);
+      } else {
+        log("rejected connection: bad token");
+        ws.close(4001, "unauthorized");
+      }
+      return;
+    }
+
+    if (msg.type === "result" && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(p.timer);
+      msg.ok ? p.resolve(msg.result) : p.reject(new Error(msg.error));
+    }
+  });
+  ws.on("close", () => {
+    if (foundry?.ws === ws) { foundry = null; log("Foundry disconnected"); }
+  });
+});
+
+const WRITE_TIMEOUT_MS = Number(process.env.BRIDGE_WRITE_TIMEOUT_MS ?? 120000); // GM approval dialog waits up to 90s
+
+function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
+  if (!foundry) {
+    return Promise.reject(new Error(
+      "Foundry is not connected. Make sure the world is open in a GM browser with the AI DM Bridge module enabled."));
+  }
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Foundry did not answer within ${timeoutMs} ms`));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    foundry.ws.send(JSON.stringify({ type: "call", id, tool, args }));
+  });
+}
+
+/* ---------------- MCP tools ---------------- */
+
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.3.0" });
+
+function tool(name, description, inputSchema, { write = false } = {}) {
+  const annotations = write ? { readOnlyHint: false, destructiveHint: false } : { readOnlyHint: true };
+  server.registerTool(name, { description, inputSchema, annotations }, async (args) => {
+    try {
+      const result = await callFoundry(name, args ?? {}, write ? WRITE_TIMEOUT_MS : TIMEOUT_MS);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 1) }] };
+    } catch (e) {
+      return { isError: true, content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
+  });
+}
+
+tool("get_world_info",
+  "Get the Foundry world name, game system, and counts of journals/actors/scenes. Call this first to learn what game is being played.",
+  {});
+
+tool("search_journals",
+  "Keyword search across all journal entries and pages (lore, NPC notes, session logs). Returns matching pages with snippets and IDs.",
+  {
+    query: z.string().describe("Words to search for, e.g. 'blacksmith Phandalin'"),
+    limit: z.number().int().min(1).max(50).optional().describe("Max results (default 10)"),
+  });
+
+tool("read_journal",
+  "Read the full text of a journal entry by ID or exact name. Optionally a single page by page ID or name.",
+  {
+    id: z.string().describe("Journal entry ID or name"),
+    page: z.string().optional().describe("Page ID or name to read only that page"),
+  });
+
+tool("list_actors",
+  "List actors (PCs, NPCs, monsters). Filter by name substring and/or actor type.",
+  {
+    query: z.string().optional().describe("Name substring filter"),
+    type: z.string().optional().describe("Actor type, e.g. 'character' or 'npc'"),
+    limit: z.number().int().min(1).max(200).optional(),
+  });
+
+tool("get_actor_summary",
+  "Get a compact summary of an actor: HP, AC, abilities, level, items, active effects, biography.",
+  { id: z.string().describe("Actor ID or name") });
+
+tool("get_actor_raw",
+  "Advanced: raw system data of an actor, for game systems the summary doesn't understand. Optional dot path (e.g. 'attributes.strength') or itemType to list that type of owned item with its data. GM view only.",
+  {
+    id: z.string().describe("Actor ID or name"),
+    path: z.string().optional().describe("Dot path inside actor.system"),
+    itemType: z.string().optional().describe("Return owned items of this type with their system data"),
+  });
+
+tool("list_scenes",
+  "List scenes (maps) in the world and which one is active.",
+  {});
+
+tool("get_current_scene",
+  "Get the active scene: its tokens (who is present), map notes, and linked journal.",
+  {});
+
+/* ---------------- Level 2: combat assistant ---------------- */
+
+tool("get_combat_state",
+  "Get the current combat: round, whose turn it is, initiative order, and each combatant's health/damage, resource pools and conditions.",
+  {});
+
+tool("get_recent_chat",
+  "Read the latest chat messages, including dice rolls with each die's result and success counts. Use it to see what players rolled.",
+  { limit: z.number().int().min(1).max(50).optional().describe("How many recent messages (default 15)") });
+
+tool("roll_dice",
+  "Roll dice privately (not posted to chat) and get each die result. Uses Foundry dice syntax: '1d20+5', '2d6', " +
+  "World of Darkness pools '6d10cs>=6' (count successes at difficulty 6), keep highest '4d6kh3'.",
+  {
+    formula: z.string().describe("Dice formula, e.g. '5d10cs>=6'"),
+    label: z.string().optional().describe("What the roll is for, echoed back"),
+  });
+
+tool("get_item",
+  "Get an item's full description and data (weapon, power/Discipline, spell, merit, gear). Give actor + item name for an owned item, or just an item name/UUID.",
+  {
+    item: z.string().describe("Item name, ID, or UUID"),
+    actor: z.string().optional().describe("Owning actor's name or ID"),
+  });
+
+tool("search_compendiums",
+  "Search compendium packs by name for rules, powers, items, monsters or journal entries. Returns UUIDs for read_compendium_entry.",
+  {
+    query: z.string().describe("Name to search for, e.g. 'Celerity' or 'frenzy'"),
+    type: z.enum(["Item", "Actor", "JournalEntry", "RollTable", "Macro", "Scene"]).optional()
+      .describe("Only packs of this document type"),
+    limit: z.number().int().min(1).max(50).optional(),
+  });
+
+tool("read_compendium_entry",
+  "Read a compendium entry (rules text, item/power description, creature stats) by the UUID from search_compendiums.",
+  { uuid: z.string().describe("UUID, e.g. 'Compendium.world.discipline.Item.abc123'") });
+
+/* ---------------- Level 3: write tools ----------------
+ * Every write goes through the Foundry module's safety layer: per-category Off / Ask GM / Auto
+ * permission, rate limit, undo log, and a GM-whispered audit note. A denied or refused write comes
+ * back as an error explaining why; the model should then narrate instead.
+ */
+const W = { write: true };
+const WRITE_NOTE = " Changes the game; the GM may need to approve it, and it can be undone.";
+
+tool("post_chat",
+  "Post narration or dialogue to the Foundry chat, as the Storyteller or as a named NPC/actor." + WRITE_NOTE,
+  {
+    text: z.string().describe("What to say. Blank lines separate paragraphs."),
+    speaker: z.string().optional().describe("Actor name to speak as (omit for the Storyteller)"),
+    whisper_gm: z.boolean().optional().describe("true = only the GM sees it"),
+  }, W);
+
+tool("roll_public",
+  "Roll dice visibly in the Foundry chat (e.g. an NPC's attack). For a secret roll use roll_dice." + WRITE_NOTE,
+  {
+    formula: z.string().describe("Dice formula, e.g. '7d10cs>=6' or '1d20+4'"),
+    label: z.string().optional().describe("Shown above the roll, e.g. 'Jimbob attacks with a knife'"),
+    speaker: z.string().optional().describe("Actor name who rolls"),
+  }, W);
+
+tool("change_health",
+  "Apply damage (positive amount) or healing (negative amount) to an actor. World of Darkness needs damage_type " +
+  "bashing/lethal/aggravated; HP-based systems ignore it. Values are clamped to the actor's limits." + WRITE_NOTE,
+  {
+    actor: z.string().describe("Actor name or ID"),
+    amount: z.number().int().describe("Positive = damage, negative = healing"),
+    damage_type: z.enum(["bashing", "lethal", "aggravated"]).optional(),
+  }, W);
+
+tool("adjust_resource",
+  "Spend (negative delta) or regain (positive delta) a resource pool such as Willpower, Blood/Bloodpool, Rage, Gnosis, " +
+  "Quintessence. World of Darkness only for now." + WRITE_NOTE,
+  {
+    actor: z.string().describe("Actor name or ID"),
+    resource: z.string().describe("Pool name, e.g. 'Willpower' or 'Blood'"),
+    delta: z.number().int().describe("Negative = spend, positive = regain"),
+  }, W);
+
+tool("set_condition",
+  "Add or remove a status condition (e.g. stunned, prone, dead) on an actor. An unknown name returns the valid list." + WRITE_NOTE,
+  {
+    actor: z.string().describe("Actor name or ID"),
+    condition: z.string().describe("Condition name or id"),
+    active: z.boolean().optional().describe("true = add (default), false = remove"),
+  }, W);
+
+tool("write_journal",
+  "Record what happened: create a journal entry in the 'AI DM' folder, or append to an existing one with append: true " +
+  "(a running session log, new NPCs, places, clues)." + WRITE_NOTE,
+  {
+    title: z.string().describe("Journal title, e.g. 'Session Log' or an NPC's name"),
+    text: z.string().describe("Content. Blank lines separate paragraphs."),
+    append: z.boolean().optional().describe("Add to the existing journal with this title"),
+  }, W);
+
+tool("advance_combat",
+  "Move the combat tracker: next_turn, previous_turn, next_round, or start." + WRITE_NOTE,
+  { action: z.enum(["next_turn", "previous_turn", "next_round", "start"]).optional().describe("Default next_turn") }, W);
+
+tool("undo_last_action",
+  "Undo the AI's most recent change (or a specific one by action_id from get_ai_action_log). Use it right away after a mistake.",
+  { action_id: z.string().optional() }, W);
+
+tool("get_ai_action_log",
+  "List the AI's recent changes to the game, with ids for undo_last_action.",
+  { limit: z.number().int().min(1).max(50).optional() });
+
+tool("get_permissions",
+  "See which kinds of changes the GM allows (off / ask / auto). Check before planning changes.",
+  {});
+
+await server.connect(new StdioServerTransport());
+log("MCP server ready on stdio");

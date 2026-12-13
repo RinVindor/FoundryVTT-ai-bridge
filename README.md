@@ -1,0 +1,123 @@
+# AI DM Bridge (v0.3: Levels 1–3)
+
+```
+AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
+```
+
+Levels 1–2 only read. Level 3 tools change the world, but only through the safety layer below.
+
+## Tools
+
+**Level 1: memory**
+| Tool | Purpose |
+|---|---|
+| `get_world_info` | World, game system, document counts |
+| `search_journals` | Keyword search across all journal pages, with snippets |
+| `read_journal` | Full text of a journal (or one page) by ID/name |
+| `list_actors` | Actors filtered by name/type |
+| `get_actor_summary` | Compact stats. Adapters: World of Darkness 20th; generic fallback for others |
+| `get_actor_raw` | Raw actor data / owned items by type, for systems without an adapter (GM view only) |
+| `list_scenes` / `get_current_scene` | Scenes, tokens present, map notes |
+
+**Level 2: combat assistant / rules lawyer**
+| Tool | Purpose |
+|---|---|
+| `get_combat_state` | Round, current turn, initiative order, each combatant's damage/HP, pools, conditions |
+| `get_recent_chat` | Last N chat messages incl. dice results and success counts |
+| `roll_dice` | Private roll, e.g. `6d10cs>=6` (WoD pool, diff 6), `1d20+5` |
+| `get_item` | Full description/data of an owned or world item |
+| `search_compendiums` / `read_compendium_entry` | Find and read rules, powers, items, creatures in compendium packs |
+
+**Level 3: full DM (writes)**
+| Tool | Category | Purpose |
+|---|---|---|
+| `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper) |
+| `roll_public` | chat | Visible roll in chat |
+| `change_health` | health | Damage (+) / healing (−). WoD: bashing/lethal/aggravated; others: HP |
+| `adjust_resource` | resources | Spend/regain Willpower, Blood, Rage, Gnosis… (WoD) |
+| `set_condition` | conditions | Add/remove status effects |
+| `write_journal` | journal | Create or append journals, always in the **AI DM** folder |
+| `advance_combat` | combat | next_turn / previous_turn / next_round / start |
+| `undo_last_action` | (original's) | Undo the latest or a specific change |
+| `get_ai_action_log`, `get_permissions` | read | What the AI changed; what it's allowed to do |
+
+### Safety layer (Module Settings)
+- **Per category: Off / Ask GM / Auto.** Defaults: chat and journal *Auto*; health, resources, conditions, combat *Ask GM*.
+- **Ask GM** shows an Approve / Deny dialog. **Deny is the default button**; no answer in 90s = denied.
+- **Undo:** each change stores the previous values (last 50 kept). From a macro:
+  `game.modules.get("ai-dm-bridge").api.undo()` (or `.undo("<actionId>")`, `.log()`).
+- **Audit:** each change is GM-whispered in chat (hidden from the AI's own chat reads).
+- **Rate limit:** 20 changes/minute by default.
+- **Hard bounds:** damage ±50, resources ±20, values clamped to the sheet's limits, text length caps.
+  The AI never gets a generic "update anything" tool.
+
+## Adding a game system
+Add a `summarizeX(actor)` function in `foundry-module/scripts/main.js`, register it in `SYSTEM_ADAPTERS`
+(keyed by `game.system.id`), and list any item types it covers in `ADAPTER_ITEM_TYPES`.
+Use `get_actor_raw` to see where that system stores its data.
+
+## Setup
+
+### 1. Foundry module
+Copy (or symlink) `foundry-module/` into your Foundry data folder as `Data/modules/ai-dm-bridge/`,
+then enable **AI DM Bridge** in your world. In *Module Settings* set:
+- **Shared secret** — any string (must match `BRIDGE_TOKEN` below)
+- **What the AI can see** — *Everything* (GM assistant) or *Player-safe*
+
+Only the active GM's browser connects; keep that tab open while playing.
+
+### 2. MCP server
+```
+cd mcp-server
+npm install
+```
+
+### 3a. Claude Desktop (`claude_desktop_config.json`)
+```json
+{
+  "mcpServers": {
+    "foundry": {
+      "command": "node",
+      "args": ["C:/path/to/mcp-server/src/index.js"],
+      "env": { "BRIDGE_TOKEN": "your-secret" }
+    }
+  }
+}
+```
+
+### 3b. LM Studio (`mcp.json`, Program tab → Install → Edit mcp.json)
+Same `mcpServers` block as above. Tips for local models:
+- Pick a model with solid tool calling (Qwen 3, Qwen 2.5 Instruct 14B+, Llama 3.1/3.3 Instruct, Mistral Small).
+  Very small models (<8B) tend to invent tool arguments.
+- Set context to at least 16k; journal pages and actor summaries add up.
+- Give it a system prompt such as: *"You are the game master. Before describing anything about the world,
+  NPCs or rules, look it up with the Foundry tools. Call get_world_info first to learn the game system.
+  Never invent stats; read them with get_actor_summary."*
+- If LM Studio runs on a different machine than Foundry (e.g. a home server), run the MCP server on
+  the **GM's machine** (where the Foundry browser tab is) and point LM Studio at it, or set
+  `BRIDGE_HOST=0.0.0.0` on the server and change the module's *MCP server URL* to that machine's address.
+
+## Environment variables
+| Var | Default |
+|---|---|
+| `BRIDGE_TOKEN` | *(empty = no auth; set one!)* |
+| `BRIDGE_PORT` | `7777` |
+| `BRIDGE_HOST` | `127.0.0.1` |
+| `BRIDGE_TIMEOUT_MS` | `15000` (read tools) |
+| `BRIDGE_WRITE_TIMEOUT_MS` | `120000` (write tools; covers the 90s approval dialog) |
+
+## Notes
+- The server binds to localhost only. If Foundry runs on another machine, the GM's *browser* must reach the server — set `BRIDGE_HOST=0.0.0.0` and update the module URL.
+- If Foundry is served over **https**, browsers block `ws://` to non-localhost addresses; keep the server on the GM's machine or put it behind `wss://`.
+- Text is capped at 4,000 chars per page to keep small local models in context.
+
+## Live tests
+With Foundry open as GM and the module enabled (and nothing else running the server on port 7777):
+```
+cd mcp-server
+node test/live-l1.mjs   # read tools
+node test/live-l2.mjs   # combat / dice / chat / compendiums (start a combat first)
+node test/live-l3.mjs   # write tools; answer the approval dialogs in Foundry as the script prints
+```
+`live-l3.mjs` posts a chat line and creates a "Session Log (test)" journal, and expects actors named
+"The Man" and "Jimbob"; edit the names for your world.

@@ -1,0 +1,1001 @@
+/**
+ * AI DM Bridge — Level 1 (read-only)
+ *
+ * Runs in the active GM's browser. Opens a WebSocket to the local MCP server,
+ * receives tool requests ({id, tool, args}), runs them against the Foundry API
+ * and replies with ({id, ok, result|error}).
+ */
+
+const MODULE_ID = "ai-dm-bridge";
+const MAX_TEXT = 4000; // cap on characters returned per document, keeps small local models happy
+
+let socket = null;
+let reconnectTimer = null;
+let retryDelay = 5000;        // grows to RETRY_MAX while the server is down
+let wasConnected = false;     // only announce disconnects that follow a real connection
+let loggedWaiting = false;    // log "waiting for server" once, not every retry
+const RETRY_MIN = 5000;
+const RETRY_MAX = 60000;
+
+/** Write-tool categories; each gets its own Off / Ask GM / Auto setting. */
+const WRITE_CATEGORIES = {
+  chat:       { label: "post to chat (narration, NPC speech, public rolls)", default: "auto" },
+  journal:    { label: "create / add to journal entries (in the 'AI DM' folder)", default: "auto" },
+  health:     { label: "change health / damage", default: "ask" },
+  resources:  { label: "spend or regain resources (Willpower, Blood, ...)", default: "ask" },
+  conditions: { label: "add or remove conditions", default: "ask" },
+  combat:     { label: "advance combat turns and rounds", default: "ask" },
+};
+
+/* ------------------------------------------------------------------ */
+/* Settings                                                            */
+/* ------------------------------------------------------------------ */
+
+Hooks.once("init", () => {
+  game.settings.register(MODULE_ID, "serverUrl", {
+    name: "MCP server URL",
+    hint: "WebSocket address of the AI DM Bridge MCP server.",
+    scope: "world", config: true, type: String, default: "ws://127.0.0.1:7777",
+    onChange: () => connect(),
+  });
+  game.settings.register(MODULE_ID, "token", {
+    name: "Shared secret",
+    hint: "Must match BRIDGE_TOKEN in the MCP server's environment.",
+    scope: "world", config: true, type: String, default: "",
+    onChange: () => connect(),
+  });
+  game.settings.register(MODULE_ID, "visibility", {
+    name: "What the AI can see",
+    hint: "'Player-safe' hides anything players couldn't open themselves (use when the AI talks to players).",
+    scope: "world", config: true, type: String, default: "gm",
+    choices: { gm: "Everything (GM view)", players: "Player-safe only" },
+  });
+  game.settings.register(MODULE_ID, "enabled", {
+    name: "Enable bridge",
+    scope: "world", config: true, type: Boolean, default: true,
+    onChange: () => connect(),
+  });
+
+  // ---- Level 3: write permissions ----
+  for (const [cat, def] of Object.entries(WRITE_CATEGORIES)) {
+    game.settings.register(MODULE_ID, `perm_${cat}`, {
+      name: `AI may: ${def.label}`,
+      hint: "Off: refused. Ask GM: a dialog asks you first (denied after 90s). Auto: happens immediately (still logged and undoable).",
+      scope: "world", config: true, type: String, default: def.default,
+      choices: { off: "Off", ask: "Ask GM", auto: "Auto" },
+    });
+  }
+  game.settings.register(MODULE_ID, "announce", {
+    name: "Whisper AI changes to GM",
+    hint: "Post a GM-only chat note for every change the AI makes.",
+    scope: "world", config: true, type: Boolean, default: true,
+  });
+  game.settings.register(MODULE_ID, "rateLimit", {
+    name: "Max AI changes per minute",
+    hint: "Stops a confused model from making a flood of changes.",
+    scope: "world", config: true, type: Number, default: 20,
+  });
+  game.settings.register(MODULE_ID, "actionLog", {
+    scope: "world", config: false, type: Array, default: [],
+  });
+
+  // Small API for macros: game.modules.get("ai-dm-bridge").api.undo()
+  game.modules.get(MODULE_ID).api = {
+    undo: (id) => undoAction(id),
+    log: () => game.settings.get(MODULE_ID, "actionLog"),
+  };
+});
+
+Hooks.once("ready", () => connect());
+
+/* ------------------------------------------------------------------ */
+/* Connection                                                          */
+/* ------------------------------------------------------------------ */
+
+function isActiveGM() {
+  // Only one client should serve requests: the active GM.
+  const gm = game.users.activeGM ?? game.users.find((u) => u.isGM && u.active);
+  return gm?.isSelf ?? false;
+}
+
+function connect() {
+  clearTimeout(reconnectTimer);
+  if (socket) { socket.onclose = null; socket.close(); socket = null; }
+  if (!game.settings.get(MODULE_ID, "enabled") || !isActiveGM()) return;
+
+  const url = game.settings.get(MODULE_ID, "serverUrl");
+  const token = game.settings.get(MODULE_ID, "token");
+  try {
+    socket = new WebSocket(url);
+  } catch (e) {
+    console.warn(`${MODULE_ID} | bad URL`, e);
+    return;
+  }
+
+  socket.onopen = () => {
+    socket.send(JSON.stringify({ type: "hello", token, world: game.world.id, system: game.system.id }));
+    console.log(`${MODULE_ID} | connected to ${url}`);
+    ui.notifications?.info("AI DM Bridge connected.");
+    wasConnected = true;
+    loggedWaiting = false;
+    retryDelay = RETRY_MIN;
+  };
+  socket.onmessage = (ev) => handleMessage(ev.data);
+  socket.onclose = () => {
+    if (wasConnected) {
+      console.log(`${MODULE_ID} | disconnected from MCP server; will reconnect when it is back`);
+      ui.notifications?.warn("AI DM Bridge disconnected.");
+      wasConnected = false;
+      retryDelay = RETRY_MIN;
+    } else if (!loggedWaiting) {
+      console.log(`${MODULE_ID} | MCP server not running at ${url}; retrying quietly (up to every ${RETRY_MAX / 1000}s). ` +
+        `The browser's red "connection refused" lines are harmless until the server starts.`);
+      loggedWaiting = true;
+    }
+    reconnectTimer = setTimeout(connect, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, RETRY_MAX);
+  };
+  socket.onerror = () => {}; // onclose handles retry
+}
+
+async function handleMessage(raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return; }
+  if (msg.type !== "call") return;
+
+  const handler = TOOLS[msg.tool];
+  let reply;
+  try {
+    if (!handler) throw new Error(`Unknown tool: ${msg.tool}`);
+    reply = { type: "result", id: msg.id, ok: true, result: await handler(msg.args ?? {}) };
+  } catch (e) {
+    reply = { type: "result", id: msg.id, ok: false, error: e.message ?? String(e) };
+  }
+  socket?.send(JSON.stringify(reply));
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+const OBSERVER = CONST.DOCUMENT_OWNERSHIP_LEVELS.OBSERVER;
+const LIMITED = CONST.DOCUMENT_OWNERSHIP_LEVELS.LIMITED;
+
+/** In player-safe mode, a document is visible if any non-GM player could see it. */
+function canSee(doc, level = OBSERVER) {
+  if (game.settings.get(MODULE_ID, "visibility") === "gm") return true;
+  return game.users.some((u) => !u.isGM && doc.testUserPermission(u, level));
+}
+
+function stripHtml(html) {
+  if (!html) return "";
+  const div = document.createElement("div");
+  // Keep paragraph/heading/list structure: break lines around block elements
+  div.innerHTML = html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|h[1-6]|li|tr|blockquote|section|table|ul|ol)>/gi, "$&\n")
+    .replace(/<li[^>]*>/gi, "$&• ");
+  // Turn Foundry content links @UUID[...]{Label} into just the label
+  return (div.textContent || "")
+    .replace(/@\w+\[[^\]]*\]\{([^}]*)\}/g, "$1")
+    .replace(/[ \t ]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function truncate(s, n = MAX_TEXT) {
+  return s.length > n ? s.slice(0, n) + " …[truncated]" : s;
+}
+
+function pageText(page) {
+  if (page.type === "text") return stripHtml(page.text?.content);
+  if (page.type === "image") return `[image] ${page.image?.caption ?? ""}`.trim();
+  return `[${page.type} page]`;
+}
+
+function findDoc(collection, idOrName) {
+  if (!idOrName) throw new Error("id or name is required");
+  return collection.get(idOrName)
+    ?? collection.getName(idOrName)
+    ?? collection.find((d) => d.name.toLowerCase() === String(idOrName).toLowerCase());
+}
+
+function snippet(text, terms, radius = 120) {
+  const lower = text.toLowerCase();
+  const idx = terms.map((t) => lower.indexOf(t)).filter((i) => i >= 0).sort((a, b) => a - b)[0];
+  if (idx === undefined) return text.slice(0, radius * 2);
+  const start = Math.max(0, idx - radius);
+  return (start > 0 ? "…" : "") + text.slice(start, idx + radius) + "…";
+}
+
+/* ------------------------------------------------------------------ */
+/* System adapters: turn system-specific actor data into compact stats */
+/* ------------------------------------------------------------------ */
+
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const loc = (key, fallback) => {
+  if (!key) return fallback;
+  const t = game.i18n.localize(key);
+  return t && t !== key ? t : fallback;
+};
+const nonEmpty = (o) => Object.fromEntries(
+  Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "" &&
+    !(typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0)));
+
+/** World of Darkness 20th (system id "worldofdarkness"). */
+function summarizeWoD(actor) {
+  const s = actor.system ?? {};
+  const out = {};
+
+  // Identity fields (only those filled in)
+  out.profile = nonEmpty({
+    concept: s.concept, nature: s.nature, demeanor: s.demeanor,
+    clan: s.clan, generation: s.generation || undefined, sect: s.sect,
+    tribe: s.tribe, auspice: s.auspice, breed: s.breed,
+    affiliation: s.affiliation, kith: s.kith, seeming: s.seeming, court: s.court,
+    creed: s.creed, house: s.house, caste: s.caste,
+  });
+
+  // Attributes grouped by physical/social/mental
+  if (s.attributes) {
+    const groups = {};
+    for (const [k, a] of Object.entries(s.attributes)) {
+      if (!a || !isNum(a.value)) continue;
+      const g = (groups[a.type ?? "other"] ??= {});
+      g[loc(a.label, k)] = a.total ?? a.value;
+    }
+    out.attributes = groups;
+  }
+
+  // Abilities: only those with dots, grouped by talent/skill/knowledge
+  if (s.abilities) {
+    const groups = {};
+    for (const [k, a] of Object.entries(s.abilities)) {
+      if (!a || !isNum(a.value) || a.value <= 0) continue;
+      const name = loc(a.label, a.altlabel || k) + (a.speciality ? ` (${a.speciality})` : "");
+      (groups[a.type ?? "other"] ??= {})[name] = a.value;
+    }
+    out.abilities = groups;
+  }
+
+  // Health: levels, damage taken, current wound penalty
+  const h = s.health;
+  if (h?.damage) {
+    const levels = Object.entries(h)
+      .filter(([, v]) => v && isNum(v.total) && v.total > 0 && "penalty" in v)
+      .map(([k, v]) => `${loc(v.label, k)}${v.total > 1 ? ` x${v.total}` : ""} (${v.penalty === -99 ? "out" : v.penalty})`);
+    out.health = nonEmpty({
+      levels,
+      damage: { bashing: h.damage.bashing, lethal: h.damage.lethal, aggravated: h.damage.aggravated },
+      woundLevel: h.damage.woundlevel ? loc(h.damage.woundlevel, h.damage.woundlevel) : "Healthy",
+      woundPenalty: h.damage.woundpenalty,
+    });
+  }
+
+  // Advantages (willpower, rage, gnosis, blood pool, virtues, path, ...)
+  const adv = {};
+  const addPool = (k, v) => {
+    if (!v || typeof v !== "object") return;
+    if (isNum(v.permanent) || isNum(v.temporary)) {
+      if (!v.permanent && !v.temporary && !(s.settings?.[`has${k}`])) return;
+      adv[loc(v.label, k)] = nonEmpty({ permanent: v.permanent, current: v.temporary, max: v.max });
+    } else {
+      for (const [k2, v2] of Object.entries(v)) addPool(k2, v2); // e.g. virtues
+    }
+  };
+  // PC-type actors keep advantages as Items; system.advantages is then only a derived copy.
+  const hasAdvantageItems = actor.items.some((i) => i.type === "Advantage");
+  if (!hasAdvantageItems) for (const [k, v] of Object.entries(s.advantages ?? {})) addPool(k, v);
+  // Type-specific top-level pools (mage quintessence/paradox, werewolf renown)
+  for (const k of ["quintessence", "paradox"]) addPool(k, s[k]);
+  if (s.renown) {
+    for (const [k, v] of Object.entries(s.renown)) {
+      if (k === "rank") { if (v) adv.Rank = v; } else addPool(k, v);
+    }
+  }
+  out.advantages = adv;
+
+  /* ---- Newer "PC" actor type: abilities, advantages, powers and splat live as Items ---- */
+  const groupName = (t) => loc(t, t)?.replace(/^wod\.\w+\./, "") ?? "other";
+  const items = actor.items;
+  const splat = items.find((i) => i.type === "Splat");
+  if (splat) out.profile = { splat: splat.name, ...(out.profile ?? {}) };
+
+  // Bio fields (PC type keeps them under system.bio, splat-specific ones in splatfields)
+  if (s.bio) {
+    const sf = {};
+    for (const [k, v] of Object.entries(s.bio.splatfields ?? {})) {
+      const val = typeof v === "object" ? v?.value : v;
+      if (val !== undefined && val !== "" && val !== 0) sf[loc(v?.label, k)] = val;
+    }
+    out.profile = nonEmpty({ ...(out.profile ?? {}),
+      concept: s.bio.concept, nature: s.bio.nature, demeanor: s.bio.demeanor,
+      derangement: s.bio.derangement, ...sf });
+  }
+
+  const abilityItems = items.filter((i) => i.type === "Ability" && i.system?.value > 0);
+  if (abilityItems.length) {
+    const groups = out.abilities ?? {};
+    for (const i of abilityItems) {
+      const name = i.name + (i.system.speciality ? ` (${i.system.speciality})` : "");
+      (groups[groupName(i.system.type)] ??= {})[name] = i.system.total || i.system.value;
+    }
+    out.abilities = groups;
+  }
+
+  for (const i of items.filter((x) => x.type === "Advantage")) {
+    // Every Advantage item is on the sheet on purpose, so show it even at 0 (e.g. an empty Blood Pool)
+    const v = i.system ?? {};
+    adv[i.name] = { permanent: v.permanent ?? 0, current: v.temporary ?? 0, max: v.max };
+  }
+
+  const powers = items.filter((i) => i.type === "Power");
+  if (powers.length) {
+    const groups = {};
+    for (const p of powers) {
+      const g = groupName(p.system?.type ?? "powers");
+      const lvl = p.system?.value;
+      (groups[g] ??= []).push(isNum(lvl) && lvl > 0 ? `${p.name} ${lvl}` : p.name);
+    }
+    out.powers = groups;
+  }
+
+  const features = items.filter((i) => i.type === "Feature" || i.type === "Trait");
+  if (features.length) {
+    out.features = features.map((f) => {
+      const v = f.system?.value;
+      const t = f.system?.type ? `${groupName(f.system.type)}: ` : "";
+      return `${t}${f.name}${isNum(v) && v > 0 ? ` ${v}` : ""}`;
+    });
+  }
+
+  if (s.bio) {
+    const bioNotes = [s.bio.background, s.bio.notes, s.bio.appearance]
+      .filter((x) => typeof x === "string" && x.trim()).map(stripHtml).join("\n\n");
+    if (bioNotes) out.notes = truncate(bioNotes, 1500);
+  }
+
+  // Werewolf/changing breed current form
+  if (s.shapes) {
+    const active = Object.entries(s.shapes).find(([, v]) => v?.isactive);
+    if (active) out.form = loc(active[1].label, active[0]);
+  }
+
+  // Conditions currently on
+  const cond = Object.entries(s.conditions ?? {}).filter(([, v]) => v === true).map(([k]) => k.replace(/^is/, ""));
+  if (cond.length) out.conditions = cond;
+
+  const notes = [s.background, s.notes, s.appearance].filter((x) => typeof x === "string" && x.trim())
+    .map(stripHtml).join("\n\n");
+  if (notes) out.notes = truncate(notes, 1500);
+  return nonEmpty(out);
+}
+
+/** Fallback for systems without an adapter: common D&D-style paths, numeric leaves only. */
+function summarizeGeneric(actor) {
+  const s = actor.system ?? {};
+  const out = {};
+  const hp = s.attributes?.hp ?? s.hp;
+  if (hp && isNum(hp.value)) out.hp = nonEmpty({ value: hp.value, max: hp.max, temp: hp.temp || undefined });
+  const ac = s.attributes?.ac?.value ?? s.attributes?.ac ?? s.ac?.value;
+  if (isNum(ac)) out.ac = ac;
+  if (s.abilities && typeof s.abilities === "object") {
+    const ab = {};
+    for (const [k, v] of Object.entries(s.abilities)) {
+      const n = isNum(v) ? v : v?.value ?? v?.mod;
+      if (isNum(n)) ab[k] = n;
+    }
+    if (Object.keys(ab).length) out.abilities = ab;
+  }
+  const level = s.details?.level?.value ?? s.details?.level ?? s.details?.cr;
+  if (isNum(level)) out.level = level;
+  const bio = s.details?.biography?.value ?? s.details?.publicNotes ?? s.biography;
+  if (typeof bio === "string" && bio) out.biography = truncate(stripHtml(bio), 1500);
+  return out;
+}
+
+/** Bookkeeping fields that mean nothing to an AI reading an item. */
+const ITEM_NOISE = new Set(["iscreated", "isvisible", "isremovable", "isactive", "version", "placement",
+  "rollresult", "isfavorited", "itemuuid", "id", "_id", "icon", "sort"]);
+
+/** Item details: description plus the simple (non-nested) numbers/strings of its data. */
+function itemDetails(doc) {
+  const sys = doc.system?.toObject?.() ?? doc.system ?? {};
+  const desc = sys.description?.value ?? sys.description ?? "";
+  const fields = {};
+  for (const [k, v] of Object.entries(sys)) {
+    if (k === "description" || k === "settings" || ITEM_NOISE.has(k)) continue;
+    if ((isNum(v) && v !== 0) || (typeof v === "string" && v && v.length < 200) || v === true) fields[k] = v;
+  }
+  return nonEmpty({
+    name: doc.name, type: doc.type, owner: doc.parent?.name,
+    description: typeof desc === "string" ? truncate(stripHtml(desc), 2500) : undefined,
+    data: fields,
+  });
+}
+
+/** One-line combat status for an actor: what a DM glances at each turn. */
+function combatStatus(actor) {
+  if (!actor) return {};
+  const s = actor.system ?? {};
+  const out = {};
+  if (game.system.id === "worldofdarkness" && s.health?.damage) {
+    const d = s.health.damage;
+    out.damage = `${d.bashing}B/${d.lethal}L/${d.aggravated}A`;
+    out.wound = d.woundlevel ? loc(d.woundlevel, d.woundlevel) : "Healthy";
+    out.woundPenalty = d.woundpenalty;
+    const pool = (n) => actor.items.find((i) => i.type === "Advantage" && i.name.toLowerCase().startsWith(n));
+    const wp = pool("willpower"), bp = pool("bloodpool") ?? pool("blood pool"), rage = pool("rage"), gnosis = pool("gnosis");
+    for (const [k, it] of [["willpower", wp], ["blood", bp], ["rage", rage], ["gnosis", gnosis]]) {
+      if (it) out[k] = `${it.system.temporary}/${it.system.permanent || it.system.max}`;
+    }
+  } else {
+    const hp = s.attributes?.hp ?? s.hp;
+    if (hp && isNum(hp.value)) out.hp = `${hp.value}/${hp.max}${hp.temp ? ` (+${hp.temp} temp)` : ""}`;
+    const ac = s.attributes?.ac?.value ?? s.ac?.value;
+    if (isNum(ac)) out.ac = ac;
+  }
+  const statuses = [...(actor.statuses ?? [])];
+  const effects = actor.effects.filter((e) => !e.disabled).map((e) => e.name);
+  const conds = [...new Set([...statuses, ...effects])];
+  if (conds.length) out.conditions = conds;
+  return out;
+}
+
+/** Turn a Foundry Roll into something an AI can reason about. */
+function describeRoll(roll) {
+  return {
+    formula: roll.formula,
+    total: roll.total,
+    dice: roll.dice.map((d) => ({
+      die: `d${d.faces}`,
+      results: d.results.filter((r) => r.active !== false).map((r) => r.result),
+      ...(d.results.some((r) => r.success !== undefined) ? {
+        successes: d.results.filter((r) => r.success).length,
+        failures: d.results.filter((r) => r.failure).length,
+      } : {}),
+    })),
+  };
+}
+
+const SYSTEM_ADAPTERS = {
+  worldofdarkness: summarizeWoD,
+};
+
+/** Item types an adapter already folds into `stats`, so they're left out of the raw item list. */
+const ADAPTER_ITEM_TYPES = {
+  worldofdarkness: ["Ability", "Advantage", "Splat", "Power", "Feature", "Trait"],
+};
+
+function summarizeSystem(actor) {
+  const fn = SYSTEM_ADAPTERS[game.system.id] ?? summarizeGeneric;
+  try { return fn(actor); } catch (e) {
+    console.warn(`${MODULE_ID} | adapter failed, using generic`, e);
+    return summarizeGeneric(actor);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Level 3 safety layer: permission, approval, rate limit, undo, audit  */
+/* ------------------------------------------------------------------ */
+
+const recentWrites = [];
+const LOG_MAX = 50;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const toHtml = (text) => String(text).split(/\n{2,}/).map((p) => `<p>${esc(p).replace(/\n/g, "<br>")}</p>`).join("");
+
+/** Show the GM an Approve / Deny dialog. Resolves false on deny, close, or timeout. */
+function askGM(title, detail, timeoutMs = 90000) {
+  return new Promise((resolve) => {
+    let done = false, dlg;
+    const finish = (v) => { if (done) return; done = true; clearTimeout(timer); resolve(v); if (!v) dlg?.close?.(); };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    dlg = new foundry.applications.api.DialogV2({
+      window: { title: "AI DM requests a change", icon: "fa-solid fa-robot" },
+      content: `<p><strong>${esc(title)}</strong></p>${detail ? `<p>${esc(detail)}</p>` : ""}
+                <p style="opacity:.7;font-size:.9em">Denied automatically in ${timeoutMs / 1000}s.</p>`,
+      buttons: [
+        // Deny is the default so Enter or a reflex click is the safe choice
+        { action: "approve", label: "Approve", icon: "fa-solid fa-check" },
+        { action: "deny", label: "Deny", icon: "fa-solid fa-xmark", default: true },
+      ],
+      submit: (result) => finish(result === "approve"),
+    });
+    dlg.addEventListener?.("close", () => finish(false));
+    dlg.render({ force: true });
+  });
+}
+
+/**
+ * Run a write through every safety check.
+ * fn(undo) performs the change and pushes undo operations onto `undo`; returns a result object.
+ */
+async function runWrite(category, tool, summary, fn, detail) {
+  const mode = game.settings.get(MODULE_ID, `perm_${category}`);
+  if (mode === "off") {
+    throw new Error(`Refused: the GM has turned off "${WRITE_CATEGORIES[category].label}". Describe the change to the GM instead.`);
+  }
+  const now = Date.now();
+  while (recentWrites.length && now - recentWrites[0] > 60000) recentWrites.shift();
+  const limit = game.settings.get(MODULE_ID, "rateLimit");
+  if (recentWrites.length >= limit) {
+    throw new Error(`Refused: rate limit of ${limit} changes per minute reached. Slow down and wait.`);
+  }
+  if (mode === "ask" && !(await askGM(summary, detail))) {
+    throw new Error(`The GM denied: ${summary}`);
+  }
+  recentWrites.push(Date.now());
+
+  const undo = [];
+  const result = await fn(undo);
+  const entry = { id: foundry.utils.randomID(), time: Date.now(), tool, category, summary, undo, undone: false };
+  const log = [...game.settings.get(MODULE_ID, "actionLog"), entry].slice(-LOG_MAX);
+  await game.settings.set(MODULE_ID, "actionLog", log);
+
+  if (game.settings.get(MODULE_ID, "announce")) {
+    await ChatMessage.create({
+      content: `<p><i class="fa-solid fa-robot"></i> <strong>AI DM:</strong> ${esc(summary)}</p>`,
+      whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
+      speaker: { alias: "AI DM Bridge" },
+      flags: { [MODULE_ID]: { audit: true, actionId: entry.id } },
+    });
+  }
+  console.log(`${MODULE_ID} | ${summary}`);
+  return { done: true, summary, actionId: entry.id, ...result };
+}
+
+/** Undo an action (latest not-yet-undone one if no id). */
+async function undoAction(id) {
+  const log = game.settings.get(MODULE_ID, "actionLog");
+  const entry = id ? log.find((e) => e.id === id) : [...log].reverse().find((e) => !e.undone);
+  if (!entry) throw new Error(id ? `No action with id ${id}` : "Nothing to undo");
+  if (entry.undone) throw new Error("That action was already undone");
+  for (const op of [...entry.undo].reverse()) {
+    const doc = await fromUuid(op.uuid);
+    if (!doc) continue; // already gone
+    if (op.op === "update") await doc.update(op.data);
+    else if (op.op === "delete") await doc.delete();
+    else if (op.op === "status") await doc.toggleStatusEffect(op.status, { active: op.active });
+  }
+  entry.undone = true;
+  await game.settings.set(MODULE_ID, "actionLog", log);
+  if (game.settings.get(MODULE_ID, "announce")) {
+    await ChatMessage.create({
+      content: `<p><i class="fa-solid fa-rotate-left"></i> <strong>AI DM undid:</strong> ${esc(entry.summary)}</p>`,
+      whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
+      speaker: { alias: "AI DM Bridge" },
+      flags: { [MODULE_ID]: { audit: true } },
+    });
+  }
+  return { undone: entry.summary, actionId: entry.id };
+}
+
+function requireActor(idOrName) {
+  const a = findDoc(game.actors, idOrName);
+  if (!a) throw new Error(`Actor not found: ${idOrName}`);
+  return a;
+}
+
+function speakerFor(actorName) {
+  if (!actorName) return { alias: "Storyteller" };
+  const a = findDoc(game.actors, actorName);
+  return a ? ChatMessage.getSpeaker({ actor: a }) : { alias: actorName };
+}
+
+/** WoD: find an Advantage item (Willpower, Bloodpool, Rage...) by loose name. */
+function findAdvantage(actor, name) {
+  const n = name.toLowerCase().replace(/[^a-z]/g, "");
+  const advs = actor.items.filter((i) => i.type === "Advantage");
+  return advs.find((i) => i.name.toLowerCase().replace(/[^a-z]/g, "") === n)
+    ?? advs.find((i) => i.name.toLowerCase().replace(/[^a-z]/g, "").startsWith(n))
+    ?? advs.find((i) => n.startsWith(i.name.toLowerCase().replace(/[^a-z]/g, "").slice(0, 5)));
+}
+
+/* ------------------------------------------------------------------ */
+/* Tools (read-only)                                                   */
+/* ------------------------------------------------------------------ */
+
+const TOOLS = {
+  async get_world_info() {
+    return {
+      world: game.world.title,
+      system: `${game.system.title} (${game.system.id} ${game.system.version})`,
+      foundry: game.version,
+      counts: {
+        journals: game.journal.size,
+        actors: game.actors.size,
+        scenes: game.scenes.size,
+        items: game.items.size,
+      },
+      visibility: game.settings.get(MODULE_ID, "visibility"),
+    };
+  },
+
+  async search_journals({ query, limit = 10 }) {
+    if (!query?.trim()) throw new Error("query is required");
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = [];
+    for (const entry of game.journal) {
+      if (!canSee(entry)) continue;
+      for (const page of entry.pages) {
+        if (!canSee(page)) continue;
+        const text = pageText(page);
+        const hay = `${entry.name} ${page.name} ${text}`.toLowerCase();
+        const score = terms.reduce((n, t) => n + (hay.includes(t) ? 1 : 0), 0)
+          + (entry.name.toLowerCase().includes(query.toLowerCase()) ? 2 : 0);
+        if (score > 0) {
+          hits.push({ score, journalId: entry.id, journal: entry.name, pageId: page.id, page: page.name,
+            snippet: snippet(text, terms) });
+        }
+      }
+    }
+    hits.sort((a, b) => b.score - a.score);
+    return { query, total: hits.length, results: hits.slice(0, limit) };
+  },
+
+  async read_journal({ id, page }) {
+    const entry = findDoc(game.journal, id);
+    if (!entry || !canSee(entry)) throw new Error(`Journal not found: ${id}`);
+    let pages = entry.pages.contents.filter((p) => canSee(p)).sort((a, b) => a.sort - b.sort);
+    if (page) {
+      const p = pages.find((x) => x.id === page || x.name.toLowerCase() === String(page).toLowerCase());
+      if (!p) throw new Error(`Page not found: ${page}`);
+      pages = [p];
+    }
+    return {
+      id: entry.id, name: entry.name, folder: entry.folder?.name ?? null,
+      pages: pages.map((p) => ({ id: p.id, name: p.name, text: truncate(pageText(p)) })),
+    };
+  },
+
+  async list_actors({ query, type, limit = 50 }) {
+    const q = query?.toLowerCase();
+    const list = game.actors
+      .filter((a) => canSee(a, LIMITED))
+      .filter((a) => !type || a.type === type)
+      .filter((a) => !q || a.name.toLowerCase().includes(q))
+      .map((a) => ({ id: a.id, name: a.name, type: a.type, folder: a.folder?.name ?? null,
+        playerOwned: a.hasPlayerOwner }));
+    return { total: list.length, actors: list.slice(0, limit) };
+  },
+
+  async get_actor_summary({ id }) {
+    const actor = findDoc(game.actors, id);
+    if (!actor || !canSee(actor, LIMITED)) throw new Error(`Actor not found: ${id}`);
+    const limitedOnly = !canSee(actor, OBSERVER);
+    const base = { id: actor.id, name: actor.name, type: actor.type, playerOwned: actor.hasPlayerOwner };
+    if (limitedOnly) return { ...base, note: "Players only have limited visibility of this actor." };
+    return {
+      ...base,
+      stats: summarizeSystem(actor),
+      items: actor.items
+        .filter((i) => !(ADAPTER_ITEM_TYPES[game.system.id] ?? []).includes(i.type))
+        .map((i) => ({ name: i.name, type: i.type })).slice(0, 100),
+      effects: actor.effects.filter((e) => !e.disabled).map((e) => e.name),
+    };
+  },
+
+  /** Raw data access for systems without an adapter. GM view only. */
+  async get_actor_raw({ id, path, itemType }) {
+    if (game.settings.get(MODULE_ID, "visibility") !== "gm") throw new Error("get_actor_raw is only available in GM view mode");
+    const actor = findDoc(game.actors, id);
+    if (!actor) throw new Error(`Actor not found: ${id}`);
+    if (itemType) {
+      return actor.items.filter((i) => i.type === itemType)
+        .map((i) => ({ name: i.name, system: i.system?.toObject?.() ?? i.system }))
+        .slice(0, 60);
+    }
+    const data = actor.system?.toObject?.() ?? actor.system;
+    const value = path ? foundry.utils.getProperty(data, path) : data;
+    const text = JSON.stringify(value ?? null);
+    return { path: path ?? "system", itemTypes: [...new Set(actor.items.map((i) => i.type))],
+      data: text.length > 12000 ? JSON.parse(JSON.stringify(Object.keys(value ?? {}))) : value,
+      note: text.length > 12000 ? "Too large; showing keys only. Pass a narrower path." : undefined };
+  },
+
+  /* ------------------------- Level 2: combat assistant ------------------------- */
+
+  async get_combat_state() {
+    const combat = game.combat;
+    if (!combat) return { inCombat: false, encounters: game.combats.size };
+    const playerSafe = game.settings.get(MODULE_ID, "visibility") === "players";
+    const current = combat.combatant;
+    const order = combat.turns
+      .filter((c) => !(playerSafe && c.hidden))
+      .map((c, i) => ({
+        order: i + 1,
+        name: c.name,
+        actorId: c.actorId,
+        initiative: c.initiative,
+        current: c.id === current?.id,
+        defeated: c.isDefeated,
+        hidden: c.hidden || undefined,
+        playerOwned: c.actor?.hasPlayerOwner ?? false,
+        ...(playerSafe && !c.actor?.hasPlayerOwner ? {} : combatStatus(c.actor)),
+      }));
+    return {
+      inCombat: true,
+      started: combat.started,
+      round: combat.round,
+      turn: combat.turn,
+      currentTurn: current?.name ?? null,
+      scene: combat.scene?.name ?? null,
+      combatants: order,
+    };
+  },
+
+  async get_recent_chat({ limit = 15 }) {
+    const playerSafe = game.settings.get(MODULE_ID, "visibility") === "players";
+    const n = Math.min(Math.max(limit, 1), 50);
+    return game.messages.contents
+      .filter((m) => !(playerSafe && (m.whisper?.length || m.blind)))
+      .filter((m) => !m.flags?.[MODULE_ID]?.audit)
+      .slice(-n)
+      .map((m) => nonEmpty({
+        time: new Date(m.timestamp).toLocaleTimeString(),
+        speaker: m.speaker?.alias ?? m.author?.name,
+        author: m.author?.name,
+        whisper: m.whisper?.length ? true : undefined,
+        flavor: m.flavor ? stripHtml(m.flavor) : undefined,
+        text: truncate(stripHtml(m.content), 800),
+        rolls: m.rolls?.length ? m.rolls.map(describeRoll) : undefined,
+      }));
+  },
+
+  async roll_dice({ formula, label }) {
+    if (!formula?.trim()) throw new Error("formula is required");
+    if (!Roll.validate(formula)) throw new Error(`Invalid dice formula: ${formula}`);
+    const roll = await new Roll(formula).evaluate();
+    return { label, ...describeRoll(roll), note: "Rolled privately; nothing was posted to chat." };
+  },
+
+  async get_item({ actor, item }) {
+    let doc;
+    if (actor) {
+      const a = findDoc(game.actors, actor);
+      if (!a || !canSee(a)) throw new Error(`Actor not found: ${actor}`);
+      doc = findDoc(a.items, item);
+    } else {
+      doc = item?.includes(".") ? await fromUuid(item) : findDoc(game.items, item);
+    }
+    if (!doc) throw new Error(`Item not found: ${item}`);
+    return itemDetails(doc);
+  },
+
+  async search_compendiums({ query, type, limit = 15 }) {
+    if (!query?.trim()) throw new Error("query is required");
+    const q = query.toLowerCase();
+    const playerSafe = game.settings.get(MODULE_ID, "visibility") === "players";
+    const hits = [];
+    for (const pack of game.packs) {
+      if (playerSafe && !pack.visible) continue;
+      if (type && pack.documentName !== type) continue;
+      const index = await pack.getIndex();
+      for (const e of index) {
+        if (!e.name?.toLowerCase().includes(q)) continue;
+        hits.push({ name: e.name, kind: pack.documentName, subtype: e.type, pack: pack.title, uuid: e.uuid ?? `Compendium.${pack.collection}.${e._id}` });
+      }
+    }
+    hits.sort((a, b) => (a.name.toLowerCase() === q ? -1 : 0) - (b.name.toLowerCase() === q ? -1 : 0) || a.name.length - b.name.length);
+    return { query, total: hits.length, results: hits.slice(0, limit) };
+  },
+
+  async read_compendium_entry({ uuid }) {
+    const doc = await fromUuid(uuid);
+    if (!doc) throw new Error(`Not found: ${uuid}`);
+    if (doc.documentName === "JournalEntry") {
+      return { name: doc.name, pages: doc.pages.contents.map((p) => ({ name: p.name, text: truncate(pageText(p)) })) };
+    }
+    if (doc.documentName === "JournalEntryPage") return { name: doc.name, text: truncate(pageText(doc)) };
+    if (doc.documentName === "Item") return itemDetails(doc);
+    if (doc.documentName === "Actor") return { name: doc.name, type: doc.type, stats: summarizeSystem(doc) };
+    return { name: doc.name, kind: doc.documentName };
+  },
+
+  /* ------------------------- Level 3: write tools (all go through runWrite) ------------------------- */
+
+  async post_chat({ text, speaker, whisper_gm = false }) {
+    if (!text?.trim()) throw new Error("text is required");
+    if (text.length > 4000) throw new Error("text too long (max 4000 characters)");
+    const sp = speakerFor(speaker);
+    const who = sp.alias ?? speaker ?? "Storyteller";
+    return runWrite("chat", "post_chat",
+      `Post ${whisper_gm ? "a GM whisper" : "to chat"} as ${who}: "${text.slice(0, 80)}${text.length > 80 ? "…" : ""}"`,
+      async (undo) => {
+        const msg = await ChatMessage.create({
+          content: toHtml(text), speaker: sp,
+          ...(whisper_gm ? { whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id) } : {}),
+        });
+        undo.push({ op: "delete", uuid: msg.uuid });
+        return { messageId: msg.id };
+      }, text);
+  },
+
+  async roll_public({ formula, label, speaker }) {
+    if (!Roll.validate(formula ?? "")) throw new Error(`Invalid dice formula: ${formula}`);
+    const sp = speakerFor(speaker);
+    return runWrite("chat", "roll_public", `Roll ${formula}${label ? ` (${label})` : ""} in chat as ${sp.alias ?? speaker ?? "Storyteller"}`,
+      async (undo) => {
+        const roll = await new Roll(formula).evaluate();
+        const msg = await roll.toMessage({ speaker: sp, flavor: label });
+        undo.push({ op: "delete", uuid: msg.uuid });
+        return describeRoll(roll);
+      });
+  },
+
+  async change_health({ actor, amount, damage_type }) {
+    const a = requireActor(actor);
+    if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 50) {
+      throw new Error("amount must be a non-zero whole number between -50 and 50 (positive = damage, negative = healing)");
+    }
+    const s = a.system;
+    if (game.system.id === "worldofdarkness" && s.health?.damage) {
+      const type = String(damage_type ?? "").toLowerCase();
+      if (!["bashing", "lethal", "aggravated"].includes(type)) {
+        throw new Error("damage_type must be bashing, lethal or aggravated");
+      }
+      const d = s.health.damage;
+      const maxLevels = s.traits?.health?.totalhealthlevels?.max
+        ?? Object.values(s.health).reduce((n, v) => n + (isNum(v?.total) ? v.total : 0), 0);
+      const totalOther = ["bashing", "lethal", "aggravated"].filter((t) => t !== type).reduce((n, t) => n + (d[t] || 0), 0);
+      const before = d[type] || 0;
+      const after = Math.max(0, Math.min(before + amount, maxLevels - totalOther));
+      if (after === before) throw new Error(`No change possible: ${a.name} has ${before} ${type} and ${maxLevels} health levels total`);
+      const verb = after > before ? `takes ${after - before} ${type}` : `heals ${before - after} ${type}`;
+      return runWrite("health", "change_health", `${a.name} ${verb} damage (${before} → ${after})`, async (undo) => {
+        undo.push({ op: "update", uuid: a.uuid, data: { [`system.health.damage.${type}`]: before } });
+        await a.update({ [`system.health.damage.${type}`]: after });
+        const fresh = game.actors.get(a.id);
+        return { actor: a.name, status: combatStatus(fresh) };
+      });
+    }
+    // Generic HP systems (dnd5e, pf2e, ...): positive amount = damage
+    const path = isNum(s.attributes?.hp?.value) ? "system.attributes.hp" : isNum(s.hp?.value) ? "system.hp" : null;
+    if (!path) throw new Error(`Don't know where ${game.system.id} stores health. Tell the GM the change instead.`);
+    const hp = foundry.utils.getProperty(a, path);
+    const before = hp.value;
+    const after = Math.max(0, Math.min(before - amount, hp.max ?? Infinity));
+    if (after === before) throw new Error(`No change possible: ${a.name} is at ${before}/${hp.max}`);
+    return runWrite("health", "change_health",
+      `${a.name} ${amount > 0 ? `takes ${before - after} damage` : `heals ${after - before}`} (HP ${before} → ${after})`,
+      async (undo) => {
+        undo.push({ op: "update", uuid: a.uuid, data: { [`${path}.value`]: before } });
+        await a.update({ [`${path}.value`]: after });
+        return { actor: a.name, hp: `${after}/${hp.max}` };
+      });
+  },
+
+  async adjust_resource({ actor, resource, delta }) {
+    const a = requireActor(actor);
+    if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 20) {
+      throw new Error("delta must be a non-zero whole number between -20 and 20 (negative = spend)");
+    }
+    if (game.system.id !== "worldofdarkness") {
+      throw new Error(`adjust_resource isn't supported for ${game.system.id} yet. Tell the GM the change instead.`);
+    }
+    const item = findAdvantage(a, resource ?? "");
+    if (!item) {
+      const names = a.items.filter((i) => i.type === "Advantage").map((i) => i.name);
+      throw new Error(`${a.name} has no resource like "${resource}". Available: ${names.join(", ") || "none"}`);
+    }
+    const v = item.system;
+    // Willpower etc. can't exceed permanent rating; pools like Blood use max
+    const cap = /blood|quintessence|gnosis|rage|glamour|pathos/i.test(item.name) ? v.max : (v.permanent || v.max);
+    const before = v.temporary ?? 0;
+    const after = Math.max(0, Math.min(before + delta, cap));
+    if (after === before) throw new Error(`No change possible: ${item.name} is ${before}/${cap}`);
+    return runWrite("resources", "adjust_resource",
+      `${a.name} ${after < before ? "spends" : "regains"} ${Math.abs(after - before)} ${item.name} (${before} → ${after})`,
+      async (undo) => {
+        undo.push({ op: "update", uuid: item.uuid, data: { "system.temporary": before } });
+        await item.update({ "system.temporary": after });
+        return { actor: a.name, resource: item.name, value: `${after}/${cap}` };
+      });
+  },
+
+  async set_condition({ actor, condition, active = true }) {
+    const a = requireActor(actor);
+    const c = String(condition ?? "").toLowerCase();
+    const effect = CONFIG.statusEffects.find((e) => e.id?.toLowerCase() === c)
+      ?? CONFIG.statusEffects.find((e) => loc(e.name ?? e.label, "").toLowerCase() === c)
+      ?? CONFIG.statusEffects.find((e) => loc(e.name ?? e.label, "").toLowerCase().includes(c));
+    if (!effect) {
+      throw new Error(`Unknown condition "${condition}". Available: ${CONFIG.statusEffects.map((e) => loc(e.name ?? e.label, e.id)).join(", ")}`);
+    }
+    const name = loc(effect.name ?? effect.label, effect.id);
+    const had = a.statuses?.has(effect.id) ?? false;
+    if (had === !!active) return { done: false, note: `${a.name} ${had ? "already has" : "doesn't have"} ${name}` };
+    return runWrite("conditions", "set_condition", `${active ? "Add" : "Remove"} ${name} ${active ? "to" : "from"} ${a.name}`,
+      async (undo) => {
+        await a.toggleStatusEffect(effect.id, { active: !!active });
+        undo.push({ op: "status", uuid: a.uuid, status: effect.id, active: had });
+        return { actor: a.name, conditions: [...(game.actors.get(a.id).statuses ?? [])] };
+      });
+  },
+
+  async write_journal({ title, text, append }) {
+    if (!title?.trim() || !text?.trim()) throw new Error("title and text are required");
+    if (text.length > 10000) throw new Error("text too long (max 10000 characters)");
+    const existing = findDoc(game.journal, title);
+    if (append && existing) {
+      const page = existing.pages.find((p) => p.type === "text");
+      return runWrite("journal", "write_journal", `Add to journal "${existing.name}": "${text.slice(0, 60)}…"`, async (undo) => {
+        if (page) {
+          undo.push({ op: "update", uuid: page.uuid, data: { "text.content": page.text.content } });
+          await page.update({ "text.content": `${page.text.content ?? ""}${toHtml(text)}` });
+        } else {
+          const [p] = await existing.createEmbeddedDocuments("JournalEntryPage", [{ name: "Log", type: "text", text: { content: toHtml(text) } }]);
+          undo.push({ op: "delete", uuid: p.uuid });
+        }
+        return { journalId: existing.id, appended: true };
+      });
+    }
+    if (existing && !append) throw new Error(`A journal named "${existing.name}" exists. Set append: true to add to it, or pick a new title.`);
+    return runWrite("journal", "write_journal", `Create journal "${title}" in the AI DM folder`, async (undo) => {
+      let folder = game.folders.find((f) => f.type === "JournalEntry" && f.name === "AI DM");
+      folder ??= await Folder.create({ name: "AI DM", type: "JournalEntry", color: "#4b2a5e" });
+      const entry = await JournalEntry.create({
+        name: title, folder: folder.id,
+        pages: [{ name: title, type: "text", text: { content: toHtml(text) } }],
+      });
+      undo.push({ op: "delete", uuid: entry.uuid });
+      return { journalId: entry.id };
+    }, text.slice(0, 300));
+  },
+
+  async advance_combat({ action = "next_turn" }) {
+    const combat = game.combat;
+    if (!combat) throw new Error("No active combat");
+    const fns = { next_turn: "nextTurn", previous_turn: "previousTurn", next_round: "nextRound", start: "startCombat" };
+    if (!fns[action]) throw new Error(`action must be one of ${Object.keys(fns).join(", ")}`);
+    if (action === "start" && combat.started) throw new Error("Combat already started");
+    return runWrite("combat", "advance_combat", `Combat: ${action.replace("_", " ")} (from round ${combat.round}, ${combat.combatant?.name ?? "no one"}'s turn)`,
+      async (undo) => {
+        undo.push({ op: "update", uuid: combat.uuid, data: { round: combat.round, turn: combat.turn } });
+        await combat[fns[action]]();
+        return { round: combat.round, currentTurn: combat.combatant?.name ?? null };
+      });
+  },
+
+  async undo_last_action({ action_id }) {
+    const log = game.settings.get(MODULE_ID, "actionLog");
+    const entry = action_id ? log.find((e) => e.id === action_id) : [...log].reverse().find((e) => !e.undone);
+    if (!entry) throw new Error("Nothing to undo");
+    const mode = game.settings.get(MODULE_ID, `perm_${entry.category}`);
+    if (mode === "off") throw new Error("Refused: that kind of change is turned off");
+    if (mode === "ask" && !(await askGM(`Undo: ${entry.summary}`))) throw new Error("The GM denied the undo");
+    return undoAction(entry.id);
+  },
+
+  async get_ai_action_log({ limit = 10 }) {
+    const log = game.settings.get(MODULE_ID, "actionLog");
+    return log.slice(-Math.min(limit, LOG_MAX)).reverse()
+      .map((e) => ({ id: e.id, time: new Date(e.time).toLocaleTimeString(), summary: e.summary, undone: e.undone }));
+  },
+
+  async get_permissions() {
+    return Object.fromEntries(Object.entries(WRITE_CATEGORIES)
+      .map(([k, v]) => [k, { what: v.label, mode: game.settings.get(MODULE_ID, `perm_${k}`) }]));
+  },
+
+  async list_scenes() {
+    return game.scenes
+      .filter((s) => canSee(s, LIMITED) || game.settings.get(MODULE_ID, "visibility") === "gm")
+      .map((s) => ({ id: s.id, name: s.name, active: s.active, viewed: s.isView }));
+  },
+
+  async get_current_scene() {
+    const scene = game.scenes.active ?? canvas?.scene;
+    if (!scene) return { scene: null };
+    const playerSafe = game.settings.get(MODULE_ID, "visibility") === "players";
+    const tokens = scene.tokens
+      .filter((t) => !(playerSafe && t.hidden))
+      .map((t) => ({ name: t.name, actorId: t.actorId, hidden: t.hidden, disposition: t.disposition }));
+    const notes = scene.notes.map((n) => n.entry?.name ?? n.text).filter(Boolean);
+    return { id: scene.id, name: scene.name, tokens, mapNotes: notes,
+      linkedJournal: scene.journal?.name ?? null };
+  },
+};

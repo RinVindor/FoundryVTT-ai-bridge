@@ -1,0 +1,20 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+const t = new StdioClientTransport({ command: "node", args: ["src/index.js"], stderr: "inherit" });
+const c = new Client({ name: "live-test", version: "1" });
+await c.connect(t);
+const call = async (name, args = {}) => { const r = await c.callTool({ name, arguments: args }); return r.content[0].text; };
+let info; const until = Date.now() + 10 * 60_000;
+while (Date.now() < until) { info = await call("get_world_info"); if (!info.startsWith("Error")) break; await new Promise(r => setTimeout(r, 3000)); }
+console.log("== get_world_info\n" + info);
+if (info.startsWith("Error")) process.exit(1);
+const cut = s => s.length > 2500 ? s.slice(0, 2500) + "\n…" : s;
+const actors = JSON.parse(await call("list_actors", { limit: 5 }));
+console.log("== list_actors\n" + cut(JSON.stringify(actors, null, 1)));
+for (const a of actors.actors) console.log("== get_actor_summary " + a.name + "\n" + cut(await call("get_actor_summary", { id: a.id })));
+console.log("== list_scenes\n" + cut(await call("list_scenes")));
+console.log("== get_current_scene\n" + cut(await call("get_current_scene")));
+const s = JSON.parse(await call("search_journals", { query: "the", limit: 3 }));
+console.log("== search_journals('the')\n" + cut(JSON.stringify(s, null, 1)));
+if (s.results[0]) console.log("== read_journal\n" + cut(await call("read_journal", { id: s.results[0].journalId, page: s.results[0].pageId })));
+console.log("ALL DONE"); await c.close(); process.exit(0);

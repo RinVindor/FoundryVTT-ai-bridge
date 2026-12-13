@@ -1,0 +1,11 @@
+{
+  "id": "ai-dm-bridge",
+  "title": "AI DM Bridge",
+  "description": "Connects Foundry VTT to an MCP server so any AI model (Claude, LM Studio, etc.) can read your world: journals, actors, scenes, combat, chat, dice and compendiums with GM-approved, undoable changes.",
+  "version": "0.3.0",
+  "compatibility": { "minimum": "12", "verified": "14" },
+  "authors": [{ "name": "RinVindor" }],
+  "url": "https://github.com/RinVindor/FoundryVTT-ai-bridge",
+  "esmodules": ["scripts/main.js"],
+  "languages": []
+}

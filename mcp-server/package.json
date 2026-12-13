@@ -1,0 +1,14 @@
+{
+  "name": "ai-dm-bridge-mcp",
+  "version": "0.3.0",
+  "description": "MCP server that bridges AI models to Foundry VTT via the ai-dm-bridge module",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": { "ai-dm-bridge-mcp": "src/index.js" },
+  "scripts": { "start": "node src/index.js" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "ws": "^8.18.0",
+    "zod": "^3.23.0"
+  }
+}
