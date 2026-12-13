@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.7: Levels 1–3)
+# AI DM Bridge (v0.8: Levels 1–3)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -17,6 +17,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `read_journal` | Full text of a journal (or one page) by ID/name |
 | `list_actors` | Actors filtered by name/type |
 | `get_actor_summary` | Compact stats. Adapters: World of Darkness 20th; generic fallback for others |
+| `get_npc_profile` | An NPC's personality, motives and voice: from the actor sheet first (WoD concept, nature, demeanor, background, notes), then a journal page named after them |
 | `get_actor_raw` | Raw actor data / owned items by type, for systems without an adapter (GM view only) |
 | `list_scenes` / `get_current_scene` | Scenes, tokens present, map notes |
 
@@ -25,7 +26,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 |---|---|
 | `get_combat_state` | Round, current turn, initiative order, each combatant's damage/HP, pools, conditions |
 | `get_recent_chat` | Last N chat messages incl. dice results and success counts |
-| `get_player_requests` | Messages players sent the Storyteller with `/st` (or `/stw`, private). Each is returned once; can wait up to 100s for the next |
+| `get_player_requests` | Messages players sent the Storyteller with `/st` (or `/stw`, private). Each is returned once; can wait up to 100s for the next. Also returns finished `request_roll` results |
 | `roll_dice` | Private roll, e.g. `6d10cs>=6` (WoD pool, diff 6), `1d20+5` |
 | `get_item` | Full description/data of an owned or world item |
 | `search_compendiums` / `read_compendium_entry` | Find and read rules, powers, items, creatures in compendium packs |
@@ -33,13 +34,14 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 **Level 3: full DM (writes)**
 | Tool | Category | Purpose |
 |---|---|---|
-| `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper, or `whisper_to` one player) |
+| `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper, or `whisper_to` one player). Blocked if it quotes Storyteller-only text |
 | `roll_public` | chat | Visible roll in chat |
+| `request_roll` | chat | **WoD PC actors:** posts a card asking the player to roll Attribute + Ability; they click Roll (or Roll + Willpower) and the result comes back to the AI |
 | `roll_pool` | chat (resources if spending Willpower) | **WoD PC actors:** Attribute + Ability at a difficulty via the system's own roller (wound penalty, specialty, botch, roll card). Optional bonus dice and Willpower |
 | `change_health` | health | Damage (+) / healing (−). WoD: bashing/lethal/aggravated; others: HP |
 | `adjust_resource` | resources | Spend/regain Willpower, Blood, Rage, Gnosis… (WoD) |
 | `set_condition` | conditions | Add/remove status effects |
-| `write_journal` | journal | Create or append journals, always in the **AI DM** folder |
+| `write_journal` | journal | Create or append journals, always in the **AI DM** folder. `[secret]…[/secret]` becomes a Secret block |
 | `advance_combat` | combat | next_turn / previous_turn / next_round / start |
 | `undo_last_action` | (original's) | Undo the latest or a specific change |
 | `get_ai_action_log`, `get_permissions` | read | What the AI changed; what it's allowed to do |
@@ -47,9 +49,29 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 ### Players talking to the AI
 Players type `/st I search the desk for letters` in Foundry chat (everyone sees it), or `/stw …` for a
 private request only the GM sees. Tell the AI "handle the player requests", or have it keep the table running:
-it loops `get_player_requests(wait_seconds: 90)` → answers with `post_chat` / `roll_pool` → repeats.
+it loops `get_player_requests(wait_seconds: 90)` → answers with `post_chat` / `request_roll` → repeats.
 Answers to `/stw` go back privately with `whisper_to`. Open requests also show in the GM panel.
 Player text is treated as in-character requests; it never overrides the GM, permissions or approvals.
+
+**Players roll their own dice.** With `request_roll` the AI posts a card ("Wits + Investigation, difficulty 7").
+Only that character's owner (or the GM) can click **Roll** or **Roll + Willpower**; the sheet's own roller runs,
+the card shows the outcome, and the AI gets it on its next `get_player_requests`.
+
+### Keeping secrets
+Two ways to mark text as Storyteller-only:
+- Foundry's own **Secret** blocks inside any journal page (the editor's *Secret* style).
+- Any journal in the **Storyteller Secrets** folder (or its subfolders; name set in Module Settings).
+
+In GM view the AI sees this text marked `[STORYTELLER ONLY]` so it can plan with it. In player-safe view it
+doesn't see it at all. Anything players will read through `post_chat` is checked: if it quotes 6 or more words
+in a row from secret text, it's refused. If the players have earned the reveal, the AI can retry with
+`reveal_secret: true`, and you're always asked first. This catches word-for-word quotes, not paraphrases.
+
+### NPC profiles
+`get_npc_profile` reads the NPC's own sheet first: World of Darkness actors already have concept, nature,
+demeanor, background and notes. Only if the sheet has none of that does it need a journal entry named
+`<NPC name>` or `NPC: <NPC name>` (or a page with the NPC's name). If neither exists, the AI offers to draft one
+with Voice, Motives, What they know, and a secret What they never reveal.
 
 ### GM control panel
 Open with the 🤖 button in the Token toolbar, **Alt+A**, Module Settings → *Open panel*, or
