@@ -85,14 +85,45 @@ npm install
 }
 ```
 
-### 3b. LM Studio (`mcp.json`, Program tab → Install → Edit mcp.json)
-Same `mcpServers` block as above. Tips for local models:
-- Pick a model with solid tool calling (Qwen 3, Qwen 2.5 Instruct 14B+, Llama 3.1/3.3 Instruct, Mistral Small).
+### 3b. LM Studio, classic app (`~/.lmstudio/mcp.json`, Program tab → Install → Edit mcp.json)
+Same `mcpServers` block as above. Restart LM Studio after editing.
+
+### 3c. Bionic (LM Studio's newer app)
+Bionic does **not** read `mcp.json`; it keeps its own list of MCP *connections*.
+Add one either way:
+- **Ask Bionic:** in a chat, send
+  *Install an MCP connection named "Foundry" that runs the local command `C:\Program Files\nodejs\node.exe`
+  with the argument `C:\path\to\FoundryVTT-ai-bridge\mcp-server\src\index.js`*.
+  Bionic shows an installation form.
+- **Or by hand:** Settings → Connections → add a local command with the same command and argument.
+
+In the form's advanced options add the environment variable `BRIDGE_TOKEN` = your shared secret
+(type it in the form, not in chat), then save with the connection enabled. Bionic starts the server
+itself, and the Foundry GM client connects within about a minute.
+
+**Check it's connected** (PowerShell): the bridge's `node.exe` should be listening on 7777 with an
+established connection from Foundry:
+```powershell
+Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningProcess
+```
+
+### Tips for local models
+- Pick a model with solid tool calling: Qwen 3.x, Gemma 4 (12B+), Llama 3.1/3.3 Instruct, Mistral Small.
   Very small models (<8B) tend to invent tool arguments.
+- On an 8 GB GPU with plenty of system RAM, mixture-of-experts models (e.g. Qwen3.6-35B-A3B,
+  Gemma 4 26B-A4B) run well with *"Force model expert weights onto CPU"* enabled.
 - Set context to at least 16k; journal pages and actor summaries add up.
-- Give it a system prompt such as: *"You are the game master. Before describing anything about the world,
-  NPCs or rules, look it up with the Foundry tools. Call get_world_info first to learn the game system.
-  Never invent stats; read them with get_actor_summary."*
+- Put the instructions in the **system prompt** (or a Bionic Project), not the first chat message, e.g.:
+  > You are the Storyteller running a tabletop game in Foundry VTT. Use the Foundry tools: call
+  > get_world_info first to learn the game system. Never invent stats, rules or lore; look them up with
+  > get_actor_summary, search_journals and search_compendiums. Use roll_dice for secret rolls and
+  > roll_public for rolls players should see. When something changes in the story, update the game with
+  > the write tools and keep a running "Session Log" with write_journal (append: true). If the GM denies
+  > a change, narrate instead and move on.
+- Start a fresh chat if the model gets muddled about tools; short contexts help small models.
+- **Sharing one PC between the model and Foundry:** in Windows *Settings → System → Display → Graphics*,
+  set `Foundry Virtual Tabletop.exe` to *Power saving* (integrated GPU) and keep its window on a monitor
+  wired to the motherboard. This frees the dedicated GPU's memory for the model.
 - If LM Studio runs on a different machine than Foundry (e.g. a home server), run the MCP server on
   the **GM's machine** (where the Foundry browser tab is) and point LM Studio at it, or set
   `BRIDGE_HOST=0.0.0.0` on the server and change the module's *MCP server URL* to that machine's address.
