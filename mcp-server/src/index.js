@@ -61,7 +61,7 @@ wss.on("connection", (ws) => {
   });
 });
 
-const WRITE_TIMEOUT_MS = Number(process.env.BRIDGE_WRITE_TIMEOUT_MS ?? 120000); // GM approval dialog waits up to 90s
+const WRITE_TIMEOUT_MS = Number(process.env.BRIDGE_WRITE_TIMEOUT_MS ?? 125000); // GM approval waits up to 120s; keep Bionic's request timeout above this (130s)
 
 function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
   if (!foundry) {
@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.10.0" }, {
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.11.0" }, {
   instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has your standing " +
     "instructions (storytellerInstructions, follow them), the game system, the GM's campaign brief and a rules primer " +
     "where the game system has one. Never count dice or invent rules yourself; look rules up with get_rules.",
@@ -118,8 +118,8 @@ tool("get_world_info",
   {});
 
 tool("get_rules",
-  "Look up a game rule before ruling on it, instead of guessing. World of Darkness topics: dice, difficulty, untrained, " +
-  "willpower, specialty, actions, combat, damage, healing. Always includes the GM's House Rules journal, which wins over the summary.",
+  "Look up a game rule before ruling on it, instead of guessing. Omit topic to list this game system's topics. " +
+  "Always includes the GM's House Rules journal, which wins over the summary.",
   { topic: z.string().optional().describe("e.g. 'dice', 'combat', 'untrained'. Omit to list topics.") });
 
 tool("get_campaign_brief",
@@ -185,12 +185,11 @@ tool("get_recent_chat",
   { limit: z.number().int().min(1).max(50).optional().describe("How many recent messages (default 15)") });
 
 tool("roll_dice",
-  "Roll dice privately (not posted to chat). For a World of Darkness pool give formula '5d10' (or just '5') and a difficulty: " +
-  "the result comes back scored (successes, 1s cancelling, botch) by the table's own dice rules. Don't count dice yourself. " +
-  "Other systems: Foundry syntax like '1d20+5' or '4d6kh3'.",
+  "Roll dice privately (not posted to chat), Foundry syntax like '1d20+5' or '4d6kh3'. With a difficulty the result comes back " +
+  "scored by this game system's rules (World of Darkness: a d10 pool like '5d10' against 2-10; d20 systems: the DC). Don't count dice yourself.",
   {
     formula: z.string().describe("Dice formula, e.g. '5d10' or '1d20+5'"),
-    difficulty: z.number().int().min(2).max(10).optional().describe("WoD difficulty: scores the d10 pool"),
+    difficulty: z.number().int().min(1).max(60).optional().describe("Scores the roll: WoD pool difficulty (2-10), or the DC of a d20 roll"),
     specialty: z.boolean().optional().describe("WoD: a relevant specialty applies (10s count extra)"),
     label: z.string().optional().describe("What the roll is for, echoed back"),
   });
@@ -244,15 +243,16 @@ tool("post_chat",
   }, W);
 
 tool("request_roll",
-  "World of Darkness: ask a player to roll their own character's pool. Posts a card in chat with Roll (and Roll + Willpower) " +
-  "buttons; the player rolls with the sheet's own roller. Prefer this over roll_pool for player characters. " +
+  "Ask a player to roll their own character's check. Posts a card in chat with a Roll button; the player rolls with the sheet's own roller. " +
+  "Prefer this over roll_pool for player characters. World of Darkness: attribute + ability (difficulty default 6). " +
+  "Last Arc: the skill, Lore/Perform field, weapon skill or defence as ability (or an attribute), and always a DC as difficulty. " +
   "The result arrives later in get_player_requests under rollResults." + WRITE_NOTE,
   {
     actor: z.string().describe("Player character's name or ID"),
     attribute: z.string().optional().describe("e.g. 'Wits'"),
-    ability: z.string().optional().describe("e.g. 'Investigation'"),
-    difficulty: z.number().int().min(2).max(10).optional().describe("Default 6"),
-    bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-)"),
+    ability: z.string().optional().describe("e.g. 'Investigation', 'Stealth', 'Lore (Arcane)'"),
+    difficulty: z.number().int().min(1).max(60).optional().describe("WoD: 2-10, default 6. d20 systems: the DC, required"),
+    bonus: z.number().int().optional().describe("WoD only: extra dice (+) or a dice penalty (-)"),
     label: z.string().optional().describe("What the roll is for, shown on the card"),
     private: z.boolean().optional().describe("Only that player and the GM see the card"),
     untrained_ok: z.boolean().optional().describe("Only if the GM said to roll a Knowledge the character has no dots in; the GM is always asked to approve"),
@@ -262,42 +262,42 @@ tool("roll_public",
   "Roll dice visibly in the Foundry chat (e.g. an NPC's attack). For a secret roll use roll_dice." + WRITE_NOTE,
   {
     formula: z.string().describe("Dice formula, e.g. '7d10' (with difficulty) or '1d20+4'"),
-    difficulty: z.number().int().min(2).max(10).optional().describe("WoD difficulty: the pool is scored and the outcome shown in chat"),
+    difficulty: z.number().int().min(1).max(60).optional().describe("Scores the roll: WoD pool difficulty (2-10), or the DC of a d20 roll"),
     specialty: z.boolean().optional().describe("WoD: a relevant specialty applies"),
     label: z.string().optional().describe("Shown above the roll, e.g. 'Jimbob attacks with a knife'"),
     speaker: z.string().optional().describe("Actor name who rolls"),
   }, W);
 
 tool("roll_pool",
-  "World of Darkness: roll an actor's dice pool (Attribute + Ability) at a difficulty, the way the character sheet does: " +
-  "wound penalties, specialties, botches and untrained-Ability rules are applied and the roll is shown in chat. Prefer this over roll_public " +
-  "for character actions in WoD. Returns successes and the outcome (botch / failure / N successes)." + WRITE_NOTE,
+  "Roll a character's check now, the way their sheet does (its own penalties, training rules and chat card). Use request_roll instead " +
+  "when a player should roll. World of Darkness: attribute + ability at a difficulty (default 6); returns successes / failure / botch. " +
+  "Last Arc: the skill, Lore/Perform field, weapon skill or defence as ability (or an attribute) and a DC; returns the total and success or failure." + WRITE_NOTE,
   {
     actor: z.string().describe("Actor name or ID"),
     attribute: z.string().optional().describe("e.g. 'Dexterity', 'Wits'"),
-    ability: z.string().optional().describe("e.g. 'Melee', 'Alertness'"),
-    difficulty: z.number().int().min(2).max(10).optional().describe("Default 6"),
-    bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-) from circumstances"),
-    use_willpower: z.boolean().optional().describe("Spend 1 Willpower for an automatic success"),
+    ability: z.string().optional().describe("e.g. 'Melee', 'Alertness', 'Stealth'"),
+    difficulty: z.number().int().min(1).max(60).optional().describe("WoD: 2-10, default 6. d20 systems: the DC, required"),
+    bonus: z.number().int().optional().describe("WoD only: extra dice (+) or a dice penalty (-) from circumstances"),
+    use_willpower: z.boolean().optional().describe("WoD: spend 1 Willpower for an automatic success"),
     untrained_ok: z.boolean().optional().describe("Only if the GM said to roll a Knowledge the character has no dots in; the GM is always asked to approve"),
     label: z.string().optional().describe("What the roll is for, e.g. 'leaping the alley gap'"),
   }, W);
 
 tool("change_health",
-  "Apply damage (positive amount) or healing (negative amount) to an actor. World of Darkness needs damage_type " +
-  "bashing/lethal/aggravated; HP-based systems ignore it. Values are clamped to the actor's limits." + WRITE_NOTE,
+  "Apply damage (positive amount) or healing (negative amount) to an actor, by the game system's own rules. World of Darkness needs damage_type " +
+  "bashing/lethal/aggravated. Last Arc: damage before Damage Reduction, damage_type optional (fire, slashing...)." + WRITE_NOTE,
   {
     actor: z.string().describe("Actor name or ID"),
     amount: z.number().int().describe("Damage is POSITIVE (2 = takes 2 damage). Negative only for healing."),
-    damage_type: z.enum(["bashing", "lethal", "aggravated"]).optional(),
+    damage_type: z.string().optional().describe("WoD: bashing, lethal or aggravated. Last Arc: slashing, fire, ice... (optional)"),
   }, W);
 
 tool("adjust_resource",
   "Spend (negative delta) or regain (positive delta) a resource pool such as Willpower, Blood/Bloodpool, Rage, Gnosis, " +
-  "Quintessence. World of Darkness only for now." + WRITE_NOTE,
+  "Quintessence (World of Darkness) or MP (Last Arc)." + WRITE_NOTE,
   {
     actor: z.string().describe("Actor name or ID"),
-    resource: z.string().describe("Pool name, e.g. 'Willpower' or 'Blood'"),
+    resource: z.string().describe("Pool name, e.g. 'Willpower', 'Blood' or 'MP'"),
     delta: z.number().int().describe("Negative = spend, positive = regain"),
   }, W);
 

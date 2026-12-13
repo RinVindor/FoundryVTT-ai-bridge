@@ -8,8 +8,9 @@
 
 import generic from "./generic.js";
 import worldofdarkness from "./worldofdarkness.js";
+import lastArc from "./last-arc-tactics-analogue.js";
 
-const ADAPTERS = { worldofdarkness };
+const ADAPTERS = { worldofdarkness, [lastArc.id]: lastArc };
 
 let cached = null;
 

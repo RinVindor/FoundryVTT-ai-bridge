@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.9: Levels 1–3)
+# AI DM Bridge (v0.11)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -99,7 +99,7 @@ Prefer pop-ups? Set *How to ask for approval* to *Pop-up dialog per request*.
 
 ### Safety layer (Module Settings)
 - **Per category: Off / Ask GM / Auto.** Defaults: chat and journal *Auto*; health, resources, conditions, combat *Ask GM*.
-- **Ask GM** queues the request in the control panel (or a pop-up dialog; Deny is its default button). No answer in 90s = denied.
+- **Ask GM** queues the request in the control panel (or a pop-up dialog; Deny is its default button). No answer in 120s = not done (the AI is told nothing changed and not to retry). If Foundry is behind another window, a desktop notification tells you an approval is waiting.
 - **Undo:** each change stores the previous values (last 50 kept). From a macro:
   `game.modules.get("ai-dm-bridge").api.undo()` (or `.undo("<actionId>")`, `.log()`).
 - **Audit:** each change is GM-whispered in chat (hidden from the AI's own chat reads).
@@ -123,6 +123,7 @@ lines in the Storyteller instructions. The core (`main.js`) never checks the sys
 | Adapter | System | Covers |
 |---|---|---|
 | `worldofdarkness.js` | World of Darkness 20th (`worldofdarkness`) | Stats, scored d10 pools, untrained Abilities, `roll_pool` / `request_roll`, health levels, Advantages, V20 rules summary |
+| `last-arc-tactics-analogue.js` | Last Arc: Tactics Analogue (`last-arc-tactics-analogue`) | Stats, d20 checks against a DC through the sheet's own rollers, damage and healing through the system's Damage Reduction / Break Gauge rules, MP, rules summary |
 | `generic.js` | Any other system | HP-style stats and health, plain dice formulas, D&D-style personality fields; rules from compendiums and House Rules |
 
 A system's adapter is merged over the generic one, so it only needs what differs.
@@ -219,7 +220,7 @@ Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningPr
 | `BRIDGE_HOST` | `127.0.0.1` |
 | `BRIDGE_TOOLSET` | `full` (26 tools) or `core` (15 essentials; better for small models) |
 | `BRIDGE_TIMEOUT_MS` | `15000` (read tools) |
-| `BRIDGE_WRITE_TIMEOUT_MS` | `120000` (write tools; covers the 90s approval dialog) |
+| `BRIDGE_WRITE_TIMEOUT_MS` | `125000` (write tools; covers the 120s approval). Keep your AI client's request timeout above it |
 
 ## Notes
 - The server binds to localhost only. If Foundry runs on another machine, the GM's *browser* must reach the server — set `BRIDGE_HOST=0.0.0.0` and update the module URL.

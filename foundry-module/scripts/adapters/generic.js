@@ -97,7 +97,10 @@ export default {
     const hp = foundry.utils.getProperty(a, path);
     const before = hp.value;
     const after = Math.max(0, Math.min(before - amount, hp.max ?? Infinity));
-    if (after === before) throw new Error(`No change possible: ${a.name} is at ${before}/${hp.max}`);
+    if (after === before) {
+      throw new Error(`No change possible: ${a.name} is at ${before}/${hp.max}` +
+        (amount < 0 ? `. ${"A negative amount heals; damage is a positive amount"} (${-amount}).` : ""));
+    }
     return {
       summary: `${a.name} ${amount > 0 ? `takes ${before - after} damage` : `heals ${after - before}`} (HP ${before} → ${after})`,
       async apply(undo) {

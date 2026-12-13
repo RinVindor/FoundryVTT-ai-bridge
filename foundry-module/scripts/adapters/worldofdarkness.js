@@ -387,6 +387,7 @@ export default {
         throw new Error(`${a.name} is a legacy "${a.type}" actor; ${tool} supports PC actors only. Use roll_public with e.g. '6d10' and a difficulty instead.`);
       }
       if (!attribute && !ability) throw new Error("Give an attribute, an ability, or both");
+      difficulty ??= 6;
       if (!Number.isInteger(difficulty) || difficulty < 2 || difficulty > 10) throw new Error("difficulty must be 2-10");
       if (!Number.isInteger(bonus) || Math.abs(bonus) > 10) throw new Error("bonus must be a whole number between -10 and 10");
 
