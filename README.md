@@ -178,3 +178,6 @@ git push origin v0.4.1
 The GitHub Action in `.github/workflows/release.yml` builds `ai-dm-bridge.zip`, stamps the version and
 download URL into `module.json`, and publishes both on a GitHub release.
 The MCP server is not part of the zip: update it with `git pull` in your clone.
+
+## License
+MIT. See [LICENSE](LICENSE).

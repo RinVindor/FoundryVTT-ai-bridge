@@ -25,7 +25,7 @@ jobs:
           cd foundry-module
           jq --arg v "$VERSION" --arg d "$DOWNLOAD" '.version = $v | .download = $d' module.json > module.tmp
           mv module.tmp module.json
-          zip -r ../ai-dm-bridge.zip module.json scripts
+          zip -r ../ai-dm-bridge.zip module.json scripts LICENSE
           cp module.json ../module.json
 
       - name: Publish release
