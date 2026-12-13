@@ -114,10 +114,25 @@ setting & era, tone, the player characters, important NPCs, house rules, and cur
 If it doesn't exist, the AI is told to offer to draft one for you. Update the plot threads after each session
 (or ask the AI to, from its Session Log).
 
-## Adding a game system
-Add a `summarizeX(actor)` function in `foundry-module/scripts/main.js`, register it in `SYSTEM_ADAPTERS`
-(keyed by `game.system.id`), and list any item types it covers in `ADAPTER_ITEM_TYPES`.
-Use `get_actor_raw` to see where that system stores its data.
+## Game system adapters
+Everything that depends on the game system lives in an **adapter** under `foundry-module/scripts/adapters/`.
+The adapter is the bridge's source of rules and policies for that system: how actors are summarised, how dice
+are rolled and scored, which rules `get_rules` knows, how health and resources change, and the system-specific
+lines in the Storyteller instructions. The core (`main.js`) never checks the system itself.
+
+| Adapter | System | Covers |
+|---|---|---|
+| `worldofdarkness.js` | World of Darkness 20th (`worldofdarkness`) | Stats, scored d10 pools, untrained Abilities, `roll_pool` / `request_roll`, health levels, Advantages, V20 rules summary |
+| `generic.js` | Any other system | HP-style stats and health, plain dice formulas, D&D-style personality fields; rules from compendiums and House Rules |
+
+A system's adapter is merged over the generic one, so it only needs what differs.
+
+### Adding a game system
+1. Copy the shape of `adapters/generic.js` (its header comment lists every member) into
+   `adapters/<system-id>.js`. Use `get_actor_raw` to see where the system stores its data.
+2. Register it in `adapters/index.js`.
+3. Leave out what the generic adapter already does right. Set `checks` only if the system has a roller
+   the bridge can call for a character's check (that enables `roll_pool` and `request_roll`).
 
 ## Setup
 
@@ -182,15 +197,12 @@ Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningPr
 - On an 8 GB GPU with plenty of system RAM, mixture-of-experts models (e.g. Qwen3.6-35B-A3B,
   Gemma 4 26B-A4B) run well with *"Force model expert weights onto CPU"* enabled.
 - Set context to at least 16k; journal pages and actor summaries add up.
-- Put the instructions in the **system prompt** (or a Bionic Project), not the first chat message, e.g.:
-  > You are the Storyteller running a tabletop game in Foundry VTT. Call get_world_info first to learn
-  > the game system, the campaign brief and the dice rules. Never invent stats, rules or lore: look them up
-  > with get_actor_summary, get_npc_profile, get_rules, search_journals and search_compendiums. Never count
-  > dice yourself. For player characters use request_roll so the player rolls; use roll_pool only when the
-  > GM asks you to roll for them. For other rolls use roll_dice (secret) or roll_public (visible) with a
-  > difficulty. Before speaking as an NPC, call get_npc_profile. When something changes in the story,
-  > update the game with the write tools and keep a running "Session Log" with write_journal
-  > (append: true). If the GM denies a change, narrate instead and move on.
+- The Storyteller instructions come from `get_world_info` itself (`storytellerInstructions`, written by the
+  system's adapter), so clients with no system prompt, like Bionic, need nothing pasted in. Start each chat with
+  something short, e.g.:
+  > You are the Storyteller. Call get_world_info first and follow its storytellerInstructions.
+
+  If your client does have a system prompt, that line is all it needs.
 - Start a fresh chat if the model gets muddled about tools; short contexts help small models.
 - **Sharing one PC between the model and Foundry:** in Windows *Settings → System → Display → Graphics*,
   set `Foundry Virtual Tabletop.exe` to *Power saving* (integrated GPU) and keep its window on a monitor

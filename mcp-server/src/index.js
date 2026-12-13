@@ -81,11 +81,10 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.9.1" }, {
-  instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has the game system, " +
-    "the GM's campaign brief and, for World of Darkness, the dice rules. Never count dice or invent rules yourself: " +
-    "roll with roll_pool / request_roll (characters) or roll_dice / roll_public with a difficulty (any other pool); " +
-    "results come back scored. Look rules up with get_rules. In World of Darkness, dice are never added into a total.",
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.10.0" }, {
+  instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has your standing " +
+    "instructions (storytellerInstructions, follow them), the game system, the GM's campaign brief and a rules primer " +
+    "where the game system has one. Never count dice or invent rules yourself; look rules up with get_rules.",
 });
 
 /**
@@ -113,8 +112,9 @@ function tool(name, description, inputSchema, { write = false, timeoutMs } = {})
 }
 
 tool("get_world_info",
-  "Call this FIRST in every chat. Returns the game system, world name, and the GM's campaign brief " +
-  "(setting, tone, house rules, plot threads), plus a dice rules primer for World of Darkness. Follow the brief; if it is missing, offer to draft one.",
+  "Call this FIRST in every chat. Returns your standing Storyteller instructions (follow them for the whole chat), the game system, " +
+  "world name, the GM's campaign brief (setting, tone, house rules, plot threads) and a dice rules primer where the system has one. " +
+  "Follow the brief; if it is missing, offer to draft one.",
   {});
 
 tool("get_rules",
@@ -288,7 +288,7 @@ tool("change_health",
   "bashing/lethal/aggravated; HP-based systems ignore it. Values are clamped to the actor's limits." + WRITE_NOTE,
   {
     actor: z.string().describe("Actor name or ID"),
-    amount: z.number().int().describe("Positive = damage, negative = healing"),
+    amount: z.number().int().describe("Damage is POSITIVE (2 = takes 2 damage). Negative only for healing."),
     damage_type: z.enum(["bashing", "lethal", "aggravated"]).optional(),
   }, W);
 
