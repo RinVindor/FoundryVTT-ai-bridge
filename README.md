@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.4: Levels 1–3)
+# AI DM Bridge (v0.5: Levels 1–3)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -42,9 +42,19 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `undo_last_action` | (original's) | Undo the latest or a specific change |
 | `get_ai_action_log`, `get_permissions` | read | What the AI changed; what it's allowed to do |
 
+### GM control panel
+Open with the 🤖 button in the Token toolbar, **Alt+A**, Module Settings → *Open panel*, or
+`game.modules.get("ai-dm-bridge").api.openPanel()`. It shows:
+- **Waiting for you:** queued approval requests with countdowns, Approve / Deny, and Approve all / Deny all.
+  The panel opens by itself (with a sound) when a request arrives.
+- **Recent AI changes:** the last 25, each with an **Undo** button.
+- **Connection light** with a Retry button, and the **permission switches**.
+
+Prefer pop-ups? Set *How to ask for approval* to *Pop-up dialog per request*.
+
 ### Safety layer (Module Settings)
 - **Per category: Off / Ask GM / Auto.** Defaults: chat and journal *Auto*; health, resources, conditions, combat *Ask GM*.
-- **Ask GM** shows an Approve / Deny dialog. **Deny is the default button**; no answer in 90s = denied.
+- **Ask GM** queues the request in the control panel (or a pop-up dialog; Deny is its default button). No answer in 90s = denied.
 - **Undo:** each change stores the previous values (last 50 kept). From a macro:
   `game.modules.get("ai-dm-bridge").api.undo()` (or `.undo("<actionId>")`, `.log()`).
 - **Audit:** each change is GM-whispered in chat (hidden from the AI's own chat reads).

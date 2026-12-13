@@ -2,7 +2,7 @@
   "id": "ai-dm-bridge",
   "title": "AI DM Bridge",
   "description": "Connects Foundry VTT to an MCP server so any AI model (Claude, LM Studio, etc.) can read your world: journals, actors, scenes, combat, chat, dice and compendiums with GM-approved, undoable changes.",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "compatibility": {
     "minimum": "12",
     "verified": "14"
@@ -14,7 +14,7 @@
   ],
   "url": "https://github.com/RinVindor/FoundryVTT-ai-bridge",
   "manifest": "https://github.com/RinVindor/FoundryVTT-ai-bridge/releases/latest/download/module.json",
-  "download": "https://github.com/RinVindor/FoundryVTT-ai-bridge/releases/download/v0.4.1/ai-dm-bridge.zip",
+  "download": "https://github.com/RinVindor/FoundryVTT-ai-bridge/releases/download/v0.5.0/ai-dm-bridge.zip",
   "bugs": "https://github.com/RinVindor/FoundryVTT-ai-bridge/issues",
   "esmodules": [
     "scripts/main.js"

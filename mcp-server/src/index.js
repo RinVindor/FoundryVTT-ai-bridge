@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.4.1" });
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.5.0" });
 
 /**
  * BRIDGE_TOOLSET=core exposes a smaller set of tools; small local models pick tools

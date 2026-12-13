@@ -68,6 +68,7 @@ Hooks.once("init", () => {
       hint: "Off: refused. Ask GM: a dialog asks you first (denied after 90s). Auto: happens immediately (still logged and undoable).",
       scope: "world", config: true, type: String, default: def.default,
       choices: { off: "Off", ask: "Ask GM", auto: "Auto" },
+      onChange: () => AIDMPanel.refresh(),
     });
   }
   game.settings.register(MODULE_ID, "announce", {
@@ -82,13 +83,53 @@ Hooks.once("init", () => {
   });
   game.settings.register(MODULE_ID, "actionLog", {
     scope: "world", config: false, type: Array, default: [],
+    onChange: () => AIDMPanel.refresh(),
+  });
+  game.settings.register(MODULE_ID, "approvalStyle", {
+    name: "How to ask for approval",
+    hint: "Control panel: requests queue up in the AI DM panel (opens by itself). Pop-up: one dialog per request.",
+    scope: "world", config: true, type: String, default: "panel",
+    choices: { panel: "Control panel queue", dialog: "Pop-up dialog per request" },
+  });
+  game.settings.registerMenu(MODULE_ID, "panelMenu", {
+    name: "AI DM Control Panel",
+    label: "Open panel",
+    hint: "Pending approvals, recent AI changes with Undo, connection status and permissions.",
+    icon: "fa-solid fa-robot",
+    type: AIDMPanel,
+    restricted: true,
+  });
+
+  game.keybindings.register(MODULE_ID, "openPanel", {
+    name: "Open AI DM Control Panel",
+    editable: [{ key: "KeyA", modifiers: ["Alt"] }],
+    restricted: true,
+    onDown: () => { AIDMPanel.open(); return true; },
   });
 
   // Small API for macros: game.modules.get("ai-dm-bridge").api.undo()
   game.modules.get(MODULE_ID).api = {
     undo: (id) => undoAction(id),
     log: () => game.settings.get(MODULE_ID, "actionLog"),
+    openPanel: () => AIDMPanel.open(),
   };
+});
+
+/* Toolbar button (left scene controls, Token tools). Handles both v12 (array) and v13+ (object) shapes. */
+Hooks.on("getSceneControlButtons", (controls) => {
+  if (!game.user?.isGM) return;
+  const tool = {
+    name: "aiDmPanel", title: "AI DM Control Panel", icon: "fa-solid fa-robot",
+    button: true, visible: true, order: 99,
+    onClick: () => AIDMPanel.open(),          // v12
+    onChange: () => AIDMPanel.open(),         // v13+
+  };
+  if (Array.isArray(controls)) {
+    controls.find((c) => c.name === "token")?.tools.push(tool);
+  } else {
+    const tokens = controls.tokens ?? controls.token;
+    if (tokens?.tools) tokens.tools.aiDmPanel = tool;
+  }
 });
 
 Hooks.once("ready", () => connect());
@@ -124,6 +165,7 @@ function connect() {
     wasConnected = true;
     loggedWaiting = false;
     retryDelay = RETRY_MIN;
+    AIDMPanel.refresh();
   };
   socket.onmessage = (ev) => handleMessage(ev.data);
   socket.onclose = () => {
@@ -132,6 +174,9 @@ function connect() {
       ui.notifications?.warn("AI DM Bridge disconnected.");
       wasConnected = false;
       retryDelay = RETRY_MIN;
+      AIDMPanel.refresh();
+      // Anything still waiting can't be answered any more
+      for (const req of [...pendingRequests]) req.finish(false);
     } else if (!loggedWaiting) {
       console.log(`${MODULE_ID} | MCP server not running at ${url}; retrying quietly (up to every ${RETRY_MAX / 1000}s). ` +
         `The browser's red "connection refused" lines are harmless until the server starts.`);
@@ -492,8 +537,31 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const toHtml = (text) => String(text).split(/\n{2,}/).map((p) => `<p>${esc(p).replace(/\n/g, "<br>")}</p>`).join("");
 
-/** Show the GM an Approve / Deny dialog. Resolves false on deny, close, or timeout. */
+/** Ask the GM to approve a change: through the control panel's queue (default) or a pop-up dialog. */
 function askGM(title, detail, timeoutMs = 90000) {
+  if (game.settings.get(MODULE_ID, "approvalStyle") === "dialog") return askGMDialog(title, detail, timeoutMs);
+  return new Promise((resolve) => {
+    const req = { id: foundry.utils.randomID(), title, detail, created: Date.now(), expires: Date.now() + timeoutMs };
+    req.finish = (approved) => {
+      if (req.done) return;
+      req.done = true;
+      clearTimeout(req.timer);
+      pendingRequests.splice(pendingRequests.indexOf(req), 1);
+      resolve(approved);
+      AIDMPanel.refresh();
+    };
+    req.timer = setTimeout(() => req.finish(false), timeoutMs);
+    pendingRequests.push(req);
+    AIDMPanel.open();
+    if (pendingRequests.length === 1) foundry.audio?.AudioHelper?.play?.({ src: "sounds/notify.wav", volume: 0.5 }, false);
+  });
+}
+
+/** Approvals waiting on the GM (shown in the control panel). */
+const pendingRequests = [];
+
+/** Pop-up Approve / Deny dialog (the "dialog" approval style). Resolves false on deny, close, or timeout. */
+function askGMDialog(title, detail, timeoutMs = 90000) {
   return new Promise((resolve) => {
     let done = false, dlg;
     const finish = (v) => { if (done) return; done = true; clearTimeout(timer); resolve(v); if (!v) dlg?.close?.(); };
@@ -576,6 +644,170 @@ async function undoAction(id) {
     });
   }
   return { undone: entry.summary, actionId: entry.id };
+}
+
+/* ------------------------------------------------------------------ */
+/* GM control panel                                                    */
+/* ------------------------------------------------------------------ */
+
+const ago = (t) => {
+  const s = Math.round((Date.now() - t) / 1000);
+  return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : new Date(t).toLocaleTimeString();
+};
+
+/**
+ * One window for everything the AI does: pending approvals, recent changes with Undo,
+ * connection status, and the permission switches.
+ */
+class AIDMPanel extends foundry.applications.api.ApplicationV2 {
+  static DEFAULT_OPTIONS = {
+    id: "ai-dm-panel",
+    classes: ["ai-dm-panel"],
+    window: { title: "AI DM Control Panel", icon: "fa-solid fa-robot", resizable: true },
+    position: { width: 440, height: 620 },
+    actions: {
+      approve: AIDMPanel.#onDecide,
+      deny: AIDMPanel.#onDecide,
+      approveAll: AIDMPanel.#onDecideAll,
+      denyAll: AIDMPanel.#onDecideAll,
+      undo: AIDMPanel.#onUndo,
+      reconnect: () => connect(),
+    },
+  };
+
+  static #instance;
+  static #ticker;
+
+  static open() {
+    if (!game.user.isGM) return;
+    this.#instance ??= new AIDMPanel();
+    if (this.#instance.rendered) {
+      this.#instance.render();
+      this.#instance.bringToFront?.() ?? this.#instance.bringToTop?.();
+    } else {
+      this.#instance.render({ force: true });
+    }
+  }
+
+  /** Re-render if open; tick once a second while approvals are counting down. */
+  static refresh() {
+    if (this.#instance?.rendered) this.#instance.render();
+    if (pendingRequests.length && !this.#ticker) {
+      this.#ticker = setInterval(() => {
+        if (!pendingRequests.length) { clearInterval(this.#ticker); this.#ticker = null; }
+        AIDMPanel.refresh();
+      }, 1000);
+    }
+  }
+
+  static #onDecide(event, target) {
+    const req = pendingRequests.find((r) => r.id === target.dataset.id);
+    req?.finish(target.dataset.action === "approve");
+  }
+
+  static #onDecideAll(event, target) {
+    const approve = target.dataset.action === "approveAll";
+    for (const req of [...pendingRequests]) req.finish(approve);
+  }
+
+  static async #onUndo(event, target) {
+    target.disabled = true;
+    try {
+      await undoAction(target.dataset.id);
+    } catch (e) {
+      ui.notifications.warn(e.message);
+    }
+    AIDMPanel.refresh();
+  }
+
+  async _renderHTML() {
+    const connected = socket?.readyState === WebSocket.OPEN && wasConnected;
+    const pending = pendingRequests.map((r) => `
+      <li class="request">
+        <div class="summary">${esc(r.title)}</div>
+        ${r.detail && r.detail !== r.title ? `<div class="detail">${esc(r.detail.slice(0, 400))}</div>` : ""}
+        <div class="row">
+          <span class="timer">${Math.max(0, Math.ceil((r.expires - Date.now()) / 1000))}s</span>
+          <button type="button" data-action="deny" data-id="${r.id}"><i class="fa-solid fa-xmark"></i> Deny</button>
+          <button type="button" data-action="approve" data-id="${r.id}" class="approve"><i class="fa-solid fa-check"></i> Approve</button>
+        </div>
+      </li>`).join("");
+
+    const log = [...game.settings.get(MODULE_ID, "actionLog")].reverse().slice(0, 25);
+    const actions = log.map((e) => `
+      <li class="action ${e.undone ? "undone" : ""}">
+        <span class="when">${ago(e.time)}</span>
+        <span class="what">${esc(e.summary)}</span>
+        ${e.undone ? `<span class="tag">undone</span>`
+          : `<button type="button" data-action="undo" data-id="${e.id}" title="Undo this change"><i class="fa-solid fa-rotate-left"></i></button>`}
+      </li>`).join("");
+
+    const perms = Object.entries(WRITE_CATEGORIES).map(([k, v]) => {
+      const mode = game.settings.get(MODULE_ID, `perm_${k}`);
+      const opts = ["off", "ask", "auto"].map((m) =>
+        `<option value="${m}" ${m === mode ? "selected" : ""}>${{ off: "Off", ask: "Ask GM", auto: "Auto" }[m]}</option>`).join("");
+      return `<label class="perm"><span>${esc(v.label)}</span><select data-perm="${k}">${opts}</select></label>`;
+    }).join("");
+
+    return `
+      <style>
+        .ai-dm-panel .window-content { display:flex; flex-direction:column; gap:.6rem; overflow-y:auto; }
+        .ai-dm-panel h3 { margin:.2rem 0; border-bottom:1px solid var(--color-border-light-2, #7a7971); font-size:1rem; }
+        .ai-dm-panel ul { list-style:none; margin:0; padding:0; }
+        .ai-dm-panel .status { display:flex; align-items:center; gap:.5rem; }
+        .ai-dm-panel .dot { width:.7rem; height:.7rem; border-radius:50%; background:${connected ? "#3c9" : "#c44"}; }
+        .ai-dm-panel .status button { margin-left:auto; flex:0 0 auto; width:auto; }
+        .ai-dm-panel .request { border:2px solid #d9a521; border-radius:6px; padding:.4rem; margin-bottom:.4rem; }
+        .ai-dm-panel .request .summary { font-weight:bold; }
+        .ai-dm-panel .request .detail { font-size:.85em; opacity:.8; white-space:pre-wrap; margin:.2rem 0; }
+        .ai-dm-panel .row { display:flex; gap:.4rem; align-items:center; }
+        .ai-dm-panel .row .timer { margin-right:auto; opacity:.7; }
+        .ai-dm-panel .row button { flex:0 0 auto; width:auto; }
+        .ai-dm-panel button.approve { background:#2e7d32; color:#fff; }
+        .ai-dm-panel .bulk { display:flex; gap:.4rem; justify-content:flex-end; }
+        .ai-dm-panel .bulk button { flex:0 0 auto; width:auto; }
+        .ai-dm-panel .action { display:flex; gap:.4rem; align-items:center; padding:.15rem 0; border-bottom:1px dotted #7a797155; }
+        .ai-dm-panel .action .when { flex:0 0 4.5em; font-size:.8em; opacity:.7; }
+        .ai-dm-panel .action .what { flex:1; font-size:.9em; }
+        .ai-dm-panel .action button { flex:0 0 auto; width:2rem; }
+        .ai-dm-panel .action.undone .what { text-decoration:line-through; opacity:.6; }
+        .ai-dm-panel .tag { font-size:.75em; opacity:.7; }
+        .ai-dm-panel .perm { display:flex; align-items:center; gap:.4rem; font-size:.85em; margin:.15rem 0; }
+        .ai-dm-panel .perm span { flex:1; }
+        .ai-dm-panel .perm select { flex:0 0 7em; }
+        .ai-dm-panel .empty { opacity:.6; font-style:italic; font-size:.9em; }
+      </style>
+      <div class="status">
+        <span class="dot"></span>
+        <span>${connected ? "Connected to the AI" : "Not connected. Is the AI app (Bionic / LM Studio) running?"}</span>
+        ${connected ? "" : `<button type="button" data-action="reconnect"><i class="fa-solid fa-plug"></i> Retry</button>`}
+      </div>
+
+      <section>
+        <h3><i class="fa-solid fa-hourglass-half"></i> Waiting for you (${pendingRequests.length})</h3>
+        ${pending ? `<ul>${pending}</ul>` : `<p class="empty">Nothing waiting. Requests appear here and this panel opens by itself.</p>`}
+        ${pendingRequests.length > 1 ? `<div class="bulk">
+            <button type="button" data-action="denyAll"><i class="fa-solid fa-xmark"></i> Deny all</button>
+            <button type="button" data-action="approveAll" class="approve"><i class="fa-solid fa-check-double"></i> Approve all</button>
+          </div>` : ""}
+      </section>
+
+      <section>
+        <h3><i class="fa-solid fa-clock-rotate-left"></i> Recent AI changes</h3>
+        ${actions ? `<ul>${actions}</ul>` : `<p class="empty">The AI hasn't changed anything yet.</p>`}
+      </section>
+
+      <section>
+        <h3><i class="fa-solid fa-shield-halved"></i> What the AI may do</h3>
+        ${perms}
+      </section>`;
+  }
+
+  _replaceHTML(result, content) {
+    content.innerHTML = result;
+    content.querySelectorAll("select[data-perm]").forEach((sel) =>
+      sel.addEventListener("change", () => game.settings.set(MODULE_ID, `perm_${sel.dataset.perm}`, sel.value)));
+  }
 }
 
 /**
