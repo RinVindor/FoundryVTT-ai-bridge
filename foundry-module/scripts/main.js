@@ -517,6 +517,14 @@ function summarizeWoD(actor) {
     out.abilities = groups;
   }
 
+  // Abilities on the sheet with no dots, by type, so the AI knows what the character can't do
+  const untrained = items.filter((i) => i.type === "Ability" && !(i.system?.value > 0) && i.system?.settings?.isvisible !== false);
+  if (untrained.length) {
+    const groups = {};
+    for (const i of untrained) (groups[groupName(i.system.type)] ??= []).push(i.name);
+    out.untrained = groups;
+  }
+
   // Health: levels, damage taken, current wound penalty
   const h = s.health;
   if (h?.damage) {
@@ -1347,8 +1355,9 @@ function resolvePool(toolName, actor, attribute, ability, difficulty, bonus, unt
       difficulty = raised;
     } else if (kind === "knowledge") {
       if (!untrainedOk) {
-        throw new Error(`${a.name} has no dots in ${abilityItem.name}, a Knowledge: under V20 it can't be rolled untrained. ` +
-          "Say the character doesn't know, or, if the Storyteller allows a try, retry with untrained_ok: true.");
+        throw new Error(`No roll was made. ${a.name} has no training in ${abilityItem.name} (a Knowledge, 0 dots), and under V20 ` +
+          "an untrained Knowledge can't be rolled. Narrate that the character simply doesn't know or recognise it: no attempt, " +
+          "no partial insight, and don't describe them as knowledgeable. Only if the GM says to let them try, retry with untrained_ok: true.");
       }
       rule = `Untrained Knowledge (${abilityItem.name}): rolled only because the Storyteller allowed it.`;
     }
@@ -1356,6 +1365,9 @@ function resolvePool(toolName, actor, attribute, ability, difficulty, bonus, unt
   const speciality = !!abilityItem && Number(abilityItem.system?.value) >= 4 && !!abilityItem.system?.speciality;
   return { a, attrKey, abilityItem, what, difficulty, rule, speciality };
 }
+
+/** An untrained Knowledge roll is the Storyteller's call, so the GM always approves it (even on Auto). */
+const needsRuling = (rule) => /^Untrained Knowledge/.test(rule ?? "");
 
 /** Drop a label that only repeats the pool (e.g. "The Man's Wits + Investigation"): it adds nothing on the card. */
 function usefulLabel(label, a, what) {
@@ -1470,6 +1482,10 @@ const TOOLS = {
         .filter((i) => !(ADAPTER_ITEM_TYPES[game.system.id] ?? []).includes(i.type))
         .map((i) => ({ name: i.name, type: i.type })).slice(0, 100),
       effects: actor.effects.filter((e) => !e.disabled).map((e) => e.name),
+      ...(game.system.id === "worldofdarkness" && actor.type === "PC" ? {
+        howToRoll: "'untrained' lists Abilities with no dots: Talents roll the Attribute alone, Skills at +1 difficulty, Knowledges not at all. To roll, call roll_pool (or request_roll for a player's character) " +
+          "with the Attribute and Ability names; it handles untrained Abilities and scoring. Never work out dice yourself.",
+      } : {}),
     };
   },
 
@@ -1496,17 +1512,21 @@ const TOOLS = {
     if (game.settings.get(MODULE_ID, "visibility") !== "gm") throw new Error("get_actor_raw is only available in GM view mode");
     const actor = findDoc(game.actors, id);
     if (!actor) throw new Error(`Actor not found: ${id}`);
+    // Kept small: a big dump crowds a small model's context and leads to broken tool calls
+    const RAW_MAX = 4000;
     if (itemType) {
-      return actor.items.filter((i) => i.type === itemType)
-        .map((i) => ({ name: i.name, system: i.system?.toObject?.() ?? i.system }))
-        .slice(0, 60);
+      const items = actor.items.filter((i) => i.type === itemType)
+        .map((i) => ({ name: i.name, system: i.system?.toObject?.() ?? i.system })).slice(0, 60);
+      if (JSON.stringify(items).length <= RAW_MAX) return items;
+      return { names: items.map((i) => i.name),
+        note: "Too large to show in full. Use get_item with the actor and an item name for one item's details." };
     }
     const data = actor.system?.toObject?.() ?? actor.system;
     const value = path ? foundry.utils.getProperty(data, path) : data;
-    const text = JSON.stringify(value ?? null);
+    const big = JSON.stringify(value ?? null).length > RAW_MAX;
     return { path: path ?? "system", itemTypes: [...new Set(actor.items.map((i) => i.type))],
-      data: text.length > 12000 ? JSON.parse(JSON.stringify(Object.keys(value ?? {}))) : value,
-      note: text.length > 12000 ? "Too large; showing keys only. Pass a narrower path." : undefined };
+      data: big ? Object.keys(value ?? {}) : value,
+      note: big ? "Too large; showing keys only. Pass a narrower path, e.g. 'attributes.wits'." : undefined };
   },
 
   /* ------------------------- Level 2: combat assistant ------------------------- */
@@ -1734,7 +1754,7 @@ const TOOLS = {
         undo.push({ op: "delete", uuid: msg.uuid });
         return { requestId: msg.id, rule,
           note: "The player rolls when ready. Get the result with get_player_requests (wait_seconds up to 100); it arrives under rollResults." };
-      });
+      }, rule, { forceAsk: needsRuling(rule) });
   },
 
   /**
@@ -1777,7 +1797,7 @@ const TOOLS = {
           pool: what, difficulty, ...scored, rule,
           dice: dice.length ? dice : undefined, willpowerSpent: use_willpower || undefined,
         });
-      });
+      }, rule, { forceAsk: needsRuling(rule) });
   },
 
   async change_health({ actor, amount, damage_type }) {

@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.9.0" }, {
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.9.1" }, {
   instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has the game system, " +
     "the GM's campaign brief and, for World of Darkness, the dice rules. Never count dice or invent rules yourself: " +
     "roll with roll_pool / request_roll (characters) or roll_dice / roll_public with a difficulty (any other pool); " +
@@ -255,7 +255,7 @@ tool("request_roll",
     bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-)"),
     label: z.string().optional().describe("What the roll is for, shown on the card"),
     private: z.boolean().optional().describe("Only that player and the GM see the card"),
-    untrained_ok: z.boolean().optional().describe("Only if the Storyteller allows rolling a Knowledge the character has no dots in"),
+    untrained_ok: z.boolean().optional().describe("Only if the GM said to roll a Knowledge the character has no dots in; the GM is always asked to approve"),
   }, W);
 
 tool("roll_public",
@@ -279,7 +279,7 @@ tool("roll_pool",
     difficulty: z.number().int().min(2).max(10).optional().describe("Default 6"),
     bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-) from circumstances"),
     use_willpower: z.boolean().optional().describe("Spend 1 Willpower for an automatic success"),
-    untrained_ok: z.boolean().optional().describe("Only if the Storyteller allows rolling a Knowledge the character has no dots in"),
+    untrained_ok: z.boolean().optional().describe("Only if the GM said to roll a Knowledge the character has no dots in; the GM is always asked to approve"),
     label: z.string().optional().describe("What the roll is for, e.g. 'leaping the alley gap'"),
   }, W);
 

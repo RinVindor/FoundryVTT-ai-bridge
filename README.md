@@ -64,7 +64,7 @@ The AI never has to count dice or remember rules:
   with a difficulty score the pool the same way. Scoring follows the WoD system's own settings (how 1s count,
   specialty 10s, Willpower), so it matches your table. Botches are reported as botches.
 - **Untrained Abilities** (the sheet's roller doesn't do these): Talents roll the Attribute alone, Skills get
-  difficulty +1, Knowledges can't be rolled unless the Storyteller allows it (`untrained_ok: true`). The rule used
+  difficulty +1, Knowledges can't be rolled unless the Storyteller allows it (`untrained_ok: true`, and you're always asked to approve). Character summaries list each character's untrained Abilities. The rule used
   is shown on the roll card and in the result.
 - **`get_rules`** gives a short V20 summary per topic, written for this module (not text from the books).
   Put your table's rulings in a journal named **House Rules** (Module Settings): it comes with every lookup
