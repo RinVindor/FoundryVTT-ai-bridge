@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.5: Levels 1–3)
+# AI DM Bridge (v0.6: Levels 1–3)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -34,6 +34,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 |---|---|---|
 | `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper) |
 | `roll_public` | chat | Visible roll in chat |
+| `roll_pool` | chat (resources if spending Willpower) | **WoD PC actors:** Attribute + Ability at a difficulty via the system's own roller (wound penalty, specialty, botch, roll card). Optional bonus dice and Willpower |
 | `change_health` | health | Damage (+) / healing (−). WoD: bashing/lethal/aggravated; others: HP |
 | `adjust_resource` | resources | Spend/regain Willpower, Blood, Rage, Gnosis… (WoD) |
 | `set_condition` | conditions | Add/remove status effects |
@@ -158,7 +159,7 @@ Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningPr
 | `BRIDGE_TOKEN` | *(empty = no auth; set one!)* |
 | `BRIDGE_PORT` | `7777` |
 | `BRIDGE_HOST` | `127.0.0.1` |
-| `BRIDGE_TOOLSET` | `full` (25 tools) or `core` (14 essentials; better for small models) |
+| `BRIDGE_TOOLSET` | `full` (26 tools) or `core` (15 essentials; better for small models) |
 | `BRIDGE_TIMEOUT_MS` | `15000` (read tools) |
 | `BRIDGE_WRITE_TIMEOUT_MS` | `120000` (write tools; covers the 90s approval dialog) |
 

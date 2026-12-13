@@ -1089,6 +1089,79 @@ const TOOLS = {
       });
   },
 
+  /**
+   * World of Darkness dice pool: Attribute + Ability at a difficulty, using the system's own roller
+   * for PC actors (wound penalty, specialty, botch, chat card), or the same V20 rules for older actor types.
+   */
+  async roll_pool({ actor, attribute, ability, difficulty = 6, bonus = 0, use_willpower = false, label }) {
+    if (game.system.id !== "worldofdarkness") throw new Error("roll_pool is for World of Darkness; use roll_public / roll_dice instead");
+    const a = requireActor(actor);
+    if (a.type !== "PC" || !a.api) {
+      throw new Error(`${a.name} is a legacy "${a.type}" actor; roll_pool supports PC actors only. Use roll_public with e.g. '6d10cs>=6' instead.`);
+    }
+    if (!attribute && !ability) throw new Error("Give an attribute, an ability, or both");
+    if (!Number.isInteger(difficulty) || difficulty < 2 || difficulty > 10) throw new Error("difficulty must be 2-10");
+    if (!Number.isInteger(bonus) || Math.abs(bonus) > 10) throw new Error("bonus must be a whole number between -10 and 10");
+
+    const s = a.system;
+    const norm = (x) => String(x ?? "").toLowerCase().replace(/[^a-z]/g, "");
+    let attrKey = null, attr = null;
+    if (attribute) {
+      const n = norm(attribute);
+      attrKey = Object.keys(s.attributes ?? {}).find((k) => norm(k) === n
+        || norm(loc(s.attributes[k]?.label, k)) === n);
+      attr = attrKey ? s.attributes[attrKey] : null;
+      if (!attr) throw new Error(`No attribute "${attribute}". Available: ${Object.keys(s.attributes ?? {}).join(", ")}`);
+    }
+
+    // Abilities are Items on PC actors
+    let abilityItem = null;
+    if (ability) {
+      const n = norm(ability);
+      abilityItem = a.items.find((i) => i.type === "Ability" && (norm(i.name) === n || norm(i.system?.id) === n));
+      if (!abilityItem) {
+        const names = a.items.filter((i) => i.type === "Ability").map((i) => i.name);
+        throw new Error(`${a.name} has no ability "${ability}". Available: ${names.join(", ")}`);
+      }
+    }
+    const abilityName = abilityItem?.name;
+
+    const what = [attr && loc(attr.label, attrKey), abilityName].filter(Boolean).join(" + ");
+    const category = use_willpower ? "resources" : "chat";
+    return runWrite(category, "roll_pool",
+      `${a.name} rolls ${what} at difficulty ${difficulty}${bonus ? ` (${bonus > 0 ? "+" : ""}${bonus} dice)` : ""}${use_willpower ? ", spending Willpower" : ""}${label ? `: ${label}` : ""}`,
+      async (undo) => {
+        // Snapshot Willpower so a spend can be undone
+        const wpItem = findAdvantage(a, "willpower");
+        const wpBefore = wpItem?.system.temporary;
+
+        // Capture the chat message the roll creates
+        let message = null;
+        const hookId = Hooks.on("createChatMessage", (m) => { if (!message && m.speaker?.actor === a.id) message = m; });
+        let successes;
+        try {
+          const opts = { difficulty, bonus, useWillpower: use_willpower };
+          successes = abilityItem
+            ? await a.api.rollAbility(abilityItem.id, attrKey, opts)
+            : await a.api.rollAttribute(attrKey, opts);
+        } finally {
+          Hooks.off("createChatMessage", hookId);
+        }
+        if (message) undo.push({ op: "delete", uuid: message.uuid });
+
+        const wpNow = findAdvantage(game.actors.get(a.id), "willpower")?.system.temporary;
+        if (wpItem && wpNow !== wpBefore) undo.push({ op: "update", uuid: wpItem.uuid, data: { "system.temporary": wpBefore } });
+
+        const dice = message?.rolls?.[0] ? describeRoll(message.rolls[0]).dice : undefined;
+        const n = Number(successes);
+        return nonEmpty({
+          pool: what, difficulty, successes,
+          outcome: n < 0 ? "botch" : n === 0 ? "failure" : `${n} success${n === 1 ? "" : "es"}`,
+          dice, willpowerSpent: use_willpower || undefined,
+        });
+      });
+  },
+
   async change_health({ actor, amount, damage_type }) {
     const a = requireActor(actor);
     if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 50) {

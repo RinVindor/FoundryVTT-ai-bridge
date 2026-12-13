@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.5.0" });
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.6.0" });
 
 /**
  * BRIDGE_TOOLSET=core exposes a smaller set of tools; small local models pick tools
@@ -91,7 +91,7 @@ const TOOLSET = (process.env.BRIDGE_TOOLSET ?? "full").toLowerCase();
 const CORE_TOOLS = new Set([
   "get_world_info", "search_journals", "read_journal", "list_actors", "get_actor_summary",
   "get_combat_state", "get_recent_chat", "roll_dice",
-  "post_chat", "roll_public", "change_health", "adjust_resource", "write_journal", "undo_last_action",
+  "post_chat", "roll_public", "roll_pool", "change_health", "adjust_resource", "write_journal", "undo_last_action",
 ]);
 
 function tool(name, description, inputSchema, { write = false } = {}) {
@@ -218,6 +218,20 @@ tool("roll_public",
     formula: z.string().describe("Dice formula, e.g. '7d10cs>=6' or '1d20+4'"),
     label: z.string().optional().describe("Shown above the roll, e.g. 'Jimbob attacks with a knife'"),
     speaker: z.string().optional().describe("Actor name who rolls"),
+  }, W);
+
+tool("roll_pool",
+  "World of Darkness: roll an actor's dice pool (Attribute + Ability) at a difficulty, the way the character sheet does: " +
+  "wound penalties, specialties and botches are applied and the roll is shown in chat. Prefer this over roll_public " +
+  "for character actions in WoD. Returns successes and the outcome (botch / failure / N successes)." + WRITE_NOTE,
+  {
+    actor: z.string().describe("Actor name or ID"),
+    attribute: z.string().optional().describe("e.g. 'Dexterity', 'Wits'"),
+    ability: z.string().optional().describe("e.g. 'Melee', 'Alertness'"),
+    difficulty: z.number().int().min(2).max(10).optional().describe("Default 6"),
+    bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-) from circumstances"),
+    use_willpower: z.boolean().optional().describe("Spend 1 Willpower for an automatic success"),
+    label: z.string().optional().describe("What the roll is for, e.g. 'leaping the alley gap'"),
   }, W);
 
 tool("change_health",
