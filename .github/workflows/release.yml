@@ -1,0 +1,37 @@
+# Push a tag like v0.4.1 to publish a release Foundry can install and update from.
+#   git tag v0.4.1 && git push origin v0.4.1
+# The workflow stamps the version and download URL into module.json, zips the module
+# (module.json at the zip root, as Foundry expects) and attaches both files to the release.
+# The manifest URL in module.json points at releases/latest, so Foundry sees each new release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build module zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DOWNLOAD="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/ai-dm-bridge.zip"
+          cd foundry-module
+          jq --arg v "$VERSION" --arg d "$DOWNLOAD" '.version = $v | .download = $d' module.json > module.tmp
+          mv module.tmp module.json
+          zip -r ../ai-dm-bridge.zip module.json scripts
+          cp module.json ../module.json
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            module.json
+            ai-dm-bridge.zip
+          generate_release_notes: true

@@ -50,6 +50,11 @@ Hooks.once("init", () => {
     scope: "world", config: true, type: String, default: "gm",
     choices: { gm: "Everything (GM view)", players: "Player-safe only" },
   });
+  game.settings.register(MODULE_ID, "briefJournal", {
+    name: "Campaign brief journal",
+    hint: "Name of a journal the AI reads at the start of every chat (setting, tone, house rules, plot threads). Leave blank to turn off.",
+    scope: "world", config: true, type: String, default: "Storyteller Brief",
+  });
   game.settings.register(MODULE_ID, "enabled", {
     name: "Enable bridge",
     scope: "world", config: true, type: Boolean, default: true,
@@ -573,6 +578,27 @@ async function undoAction(id) {
   return { undone: entry.summary, actionId: entry.id };
 }
 
+/**
+ * The campaign brief: a GM-written journal (setting, tone, house rules, plot threads)
+ * handed to the AI with get_world_info so every chat starts with the same memory.
+ */
+function readBrief(limit = MAX_TEXT) {
+  const name = game.settings.get(MODULE_ID, "briefJournal")?.trim();
+  if (!name) return null;
+  const entry = findDoc(game.journal, name);
+  if (!entry || !canSee(entry)) {
+    return {
+      missing: true,
+      note: `No journal named "${name}" yet. Offer to draft one with write_journal (title "${name}") ` +
+        "covering: setting & era, tone, the player characters, important NPCs, house rules, and current plot threads. " +
+        "The GM can then move and edit it.",
+    };
+  }
+  const text = entry.pages.contents.filter((p) => canSee(p)).sort((a, b) => a.sort - b.sort)
+    .map((p) => `## ${p.name}\n${pageText(p)}`).join("\n\n");
+  return { title: entry.name, text: truncate(text, limit) };
+}
+
 function requireActor(idOrName) {
   const a = findDoc(game.actors, idOrName);
   if (!a) throw new Error(`Actor not found: ${idOrName}`);
@@ -611,7 +637,12 @@ const TOOLS = {
         items: game.items.size,
       },
       visibility: game.settings.get(MODULE_ID, "visibility"),
+      campaignBrief: readBrief(),
     };
+  },
+
+  async get_campaign_brief() {
+    return { campaignBrief: readBrief(MAX_TEXT * 3) };
   },
 
   async search_journals({ query, limit = 10 }) {

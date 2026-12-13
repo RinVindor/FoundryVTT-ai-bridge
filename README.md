@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.3: Levels 1–3)
+# AI DM Bridge (v0.4: Levels 1–3)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -11,7 +11,8 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 **Level 1: memory**
 | Tool | Purpose |
 |---|---|
-| `get_world_info` | World, game system, document counts |
+| `get_world_info` | World, game system, counts, and the **campaign brief**. The AI should call it first |
+| `get_campaign_brief` | The campaign brief in full |
 | `search_journals` | Keyword search across all journal pages, with snippets |
 | `read_journal` | Full text of a journal (or one page) by ID/name |
 | `list_actors` | Actors filtered by name/type |
@@ -51,6 +52,13 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 - **Hard bounds:** damage ±50, resources ±20, values clamped to the sheet's limits, text length caps.
   The AI never gets a generic "update anything" tool.
 
+## Campaign brief (memory between chats)
+Create a journal named **Storyteller Brief** (the name is a module setting). Its text is handed to the AI
+in `get_world_info`, so every chat starts from the same facts. A good brief has short sections for:
+setting & era, tone, the player characters, important NPCs, house rules, and current plot threads.
+If it doesn't exist, the AI is told to offer to draft one for you. Update the plot threads after each session
+(or ask the AI to, from its Session Log).
+
 ## Adding a game system
 Add a `summarizeX(actor)` function in `foundry-module/scripts/main.js`, register it in `SYSTEM_ADAPTERS`
 (keyed by `game.system.id`), and list any item types it covers in `ADAPTER_ITEM_TYPES`.
@@ -59,8 +67,14 @@ Use `get_actor_raw` to see where that system stores its data.
 ## Setup
 
 ### 1. Foundry module
-Copy (or symlink) `foundry-module/` into your Foundry data folder as `Data/modules/ai-dm-bridge/`,
-then enable **AI DM Bridge** in your world. In *Module Settings* set:
+In Foundry's setup screen: **Add-on Modules → Install Module**, paste this into *Manifest URL*, and install:
+```
+https://github.com/RinVindor/FoundryVTT-ai-bridge/releases/latest/download/module.json
+```
+Foundry will then offer updates when a new release is published.
+(For development you can instead copy or symlink `foundry-module/` to `Data/modules/ai-dm-bridge/`.)
+
+Enable **AI DM Bridge** in your world. In *Module Settings* set:
 - **Shared secret** — any string (must match `BRIDGE_TOKEN` below)
 - **What the AI can see** — *Everything* (GM assistant) or *Player-safe*
 
@@ -134,6 +148,7 @@ Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningPr
 | `BRIDGE_TOKEN` | *(empty = no auth; set one!)* |
 | `BRIDGE_PORT` | `7777` |
 | `BRIDGE_HOST` | `127.0.0.1` |
+| `BRIDGE_TOOLSET` | `full` (25 tools) or `core` (14 essentials; better for small models) |
 | `BRIDGE_TIMEOUT_MS` | `15000` (read tools) |
 | `BRIDGE_WRITE_TIMEOUT_MS` | `120000` (write tools; covers the 90s approval dialog) |
 
@@ -152,3 +167,14 @@ node test/live-l3.mjs   # write tools; answer the approval dialogs in Foundry as
 ```
 `live-l3.mjs` posts a chat line and creates a "Session Log (test)" journal, and expects actors named
 "The Man" and "Jimbob"; edit the names for your world.
+`node test/toolsets.mjs` needs no Foundry and lists the tools for each `BRIDGE_TOOLSET`.
+
+## Releasing
+Bump `version` in `foundry-module/module.json` and `mcp-server/package.json`, commit, then:
+```
+git tag v0.4.1
+git push origin v0.4.1
+```
+The GitHub Action in `.github/workflows/release.yml` builds `ai-dm-bridge.zip`, stamps the version and
+download URL into `module.json`, and publishes both on a GitHub release.
+The MCP server is not part of the zip: update it with `git pull` in your clone.

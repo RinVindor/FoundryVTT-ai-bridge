@@ -81,9 +81,21 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.3.0" });
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.4.0" });
+
+/**
+ * BRIDGE_TOOLSET=core exposes a smaller set of tools; small local models pick tools
+ * more reliably from a short list. Default "full" exposes everything.
+ */
+const TOOLSET = (process.env.BRIDGE_TOOLSET ?? "full").toLowerCase();
+const CORE_TOOLS = new Set([
+  "get_world_info", "search_journals", "read_journal", "list_actors", "get_actor_summary",
+  "get_combat_state", "get_recent_chat", "roll_dice",
+  "post_chat", "roll_public", "change_health", "adjust_resource", "write_journal", "undo_last_action",
+]);
 
 function tool(name, description, inputSchema, { write = false } = {}) {
+  if (TOOLSET === "core" && !CORE_TOOLS.has(name)) return;
   const annotations = write ? { readOnlyHint: false, destructiveHint: false } : { readOnlyHint: true };
   server.registerTool(name, { description, inputSchema, annotations }, async (args) => {
     try {
@@ -96,7 +108,12 @@ function tool(name, description, inputSchema, { write = false } = {}) {
 }
 
 tool("get_world_info",
-  "Get the Foundry world name, game system, and counts of journals/actors/scenes. Call this first to learn what game is being played.",
+  "Call this FIRST in every chat. Returns the game system, world name, and the GM's campaign brief " +
+  "(setting, tone, house rules, plot threads). Follow the brief; if it is missing, offer to draft one.",
+  {});
+
+tool("get_campaign_brief",
+  "Re-read the GM's campaign brief in full (longer than the copy in get_world_info).",
   {});
 
 tool("search_journals",
