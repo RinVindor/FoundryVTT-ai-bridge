@@ -180,4 +180,6 @@ download URL into `module.json`, and publishes both on a GitHub release.
 The MCP server is not part of the zip: update it with `git pull` in your clone.
 
 ## License
-MIT. See [LICENSE](LICENSE).
+[PolyForm Noncommercial 1.0.0](LICENSE). Free to use, modify and share for **non-commercial** purposes:
+personal games, hobby groups, clubs, education. **Commercial use requires a separate license from the author.**
+Open an issue on this repository to ask.

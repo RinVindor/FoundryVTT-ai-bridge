@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "description": "MCP server that bridges AI models to Foundry VTT via the ai-dm-bridge module",
   "type": "module",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "main": "src/index.js",
   "bin": { "ai-dm-bridge-mcp": "src/index.js" },
   "scripts": { "start": "node src/index.js" },
