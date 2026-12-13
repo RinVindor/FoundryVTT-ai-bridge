@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.8: Levels 1–3)
+# AI DM Bridge (v0.9: Levels 1–3)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -11,7 +11,8 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 **Level 1: memory**
 | Tool | Purpose |
 |---|---|
-| `get_world_info` | World, game system, counts, and the **campaign brief**. The AI should call it first |
+| `get_world_info` | World, game system, counts, the **campaign brief**, and (WoD) a dice rules primer. The AI should call it first |
+| `get_rules` | Rules lookup by topic (WoD: dice, difficulty, untrained, willpower, specialty, actions, combat, damage, healing), always with your **House Rules** journal |
 | `get_campaign_brief` | The campaign brief in full |
 | `search_journals` | Keyword search across all journal pages, with snippets |
 | `read_journal` | Full text of a journal (or one page) by ID/name |
@@ -27,7 +28,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `get_combat_state` | Round, current turn, initiative order, each combatant's damage/HP, pools, conditions |
 | `get_recent_chat` | Last N chat messages incl. dice results and success counts |
 | `get_player_requests` | Messages players sent the Storyteller with `/st` (or `/stw`, private). Each is returned once; can wait up to 100s for the next. Also returns finished `request_roll` results |
-| `roll_dice` | Private roll, e.g. `6d10cs>=6` (WoD pool, diff 6), `1d20+5` |
+| `roll_dice` | Private roll. WoD: `6d10` with a difficulty comes back scored (successes, 1s, botch). Others: `1d20+5` |
 | `get_item` | Full description/data of an owned or world item |
 | `search_compendiums` / `read_compendium_entry` | Find and read rules, powers, items, creatures in compendium packs |
 
@@ -35,7 +36,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | Tool | Category | Purpose |
 |---|---|---|
 | `post_chat` | chat | Narration or NPC dialogue (optionally GM-whisper, or `whisper_to` one player). Blocked if it quotes Storyteller-only text |
-| `roll_public` | chat | Visible roll in chat |
+| `roll_public` | chat | Visible roll in chat; with a difficulty the WoD outcome is scored and shown |
 | `request_roll` | chat | **WoD PC actors:** posts a card asking the player to roll Attribute + Ability; they click Roll (or Roll + Willpower) and the result comes back to the AI |
 | `roll_pool` | chat (resources if spending Willpower) | **WoD PC actors:** Attribute + Ability at a difficulty via the system's own roller (wound penalty, specialty, botch, roll card). Optional bonus dice and Willpower |
 | `change_health` | health | Damage (+) / healing (−). WoD: bashing/lethal/aggravated; others: HP |
@@ -56,6 +57,19 @@ Player text is treated as in-character requests; it never overrides the GM, perm
 **Players roll their own dice.** With `request_roll` the AI posts a card ("Wits + Investigation, difficulty 7").
 Only that character's owner (or the GM) can click **Roll** or **Roll + Willpower**; the sheet's own roller runs,
 the card shows the outcome, and the AI gets it on its next `get_player_requests`.
+
+### Dice rules (World of Darkness)
+The AI never has to count dice or remember rules:
+- **Every d10 pool comes back scored**: `roll_pool` and `request_roll` use the sheet's roller; `roll_dice` / `roll_public`
+  with a difficulty score the pool the same way. Scoring follows the WoD system's own settings (how 1s count,
+  specialty 10s, Willpower), so it matches your table. Botches are reported as botches.
+- **Untrained Abilities** (the sheet's roller doesn't do these): Talents roll the Attribute alone, Skills get
+  difficulty +1, Knowledges can't be rolled unless the Storyteller allows it (`untrained_ok: true`). The rule used
+  is shown on the roll card and in the result.
+- **`get_rules`** gives a short V20 summary per topic, written for this module (not text from the books).
+  Put your table's rulings in a journal named **House Rules** (Module Settings): it comes with every lookup
+  and wins over the summary.
+- **`get_world_info`** includes a short dice primer, so every chat starts with the basics.
 
 ### Keeping secrets
 Two ways to mark text as Storyteller-only:
@@ -169,12 +183,14 @@ Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningPr
   Gemma 4 26B-A4B) run well with *"Force model expert weights onto CPU"* enabled.
 - Set context to at least 16k; journal pages and actor summaries add up.
 - Put the instructions in the **system prompt** (or a Bionic Project), not the first chat message, e.g.:
-  > You are the Storyteller running a tabletop game in Foundry VTT. Use the Foundry tools: call
-  > get_world_info first to learn the game system. Never invent stats, rules or lore; look them up with
-  > get_actor_summary, search_journals and search_compendiums. Use roll_dice for secret rolls and
-  > roll_public for rolls players should see. When something changes in the story, update the game with
-  > the write tools and keep a running "Session Log" with write_journal (append: true). If the GM denies
-  > a change, narrate instead and move on.
+  > You are the Storyteller running a tabletop game in Foundry VTT. Call get_world_info first to learn
+  > the game system, the campaign brief and the dice rules. Never invent stats, rules or lore: look them up
+  > with get_actor_summary, get_npc_profile, get_rules, search_journals and search_compendiums. Never count
+  > dice yourself. For player characters use request_roll so the player rolls; use roll_pool only when the
+  > GM asks you to roll for them. For other rolls use roll_dice (secret) or roll_public (visible) with a
+  > difficulty. Before speaking as an NPC, call get_npc_profile. When something changes in the story,
+  > update the game with the write tools and keep a running "Session Log" with write_journal
+  > (append: true). If the GM denies a change, narrate instead and move on.
 - Start a fresh chat if the model gets muddled about tools; short contexts help small models.
 - **Sharing one PC between the model and Foundry:** in Windows *Settings → System → Display → Graphics*,
   set `Foundry Virtual Tabletop.exe` to *Power saving* (integrated GPU) and keep its window on a monitor

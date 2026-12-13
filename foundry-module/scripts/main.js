@@ -107,6 +107,11 @@ Hooks.once("init", () => {
     onDown: () => { AIDMPanel.open(); return true; },
   });
 
+  game.settings.register(MODULE_ID, "houseRulesJournal", {
+    name: "House rules journal",
+    hint: "Name of a journal with your table's rulings. The AI reads it with every rules lookup, and it overrides the built-in rules summary.",
+    scope: "world", config: true, type: String, default: "House Rules",
+  });
   game.settings.register(MODULE_ID, "secretsFolder", {
     name: "Storyteller-only journal folder",
     hint: "Journals in this folder (and its subfolders) are for the AI's planning only. Like Foundry's Secret blocks, the AI is stopped from quoting them in chat.",
@@ -237,7 +242,7 @@ async function rollForRequest(message, useWillpower) {
   const result = {
     type: "rollResult", requestId: message.id, successes: Number(successes),
     willpower: useWillpower || undefined, rolledBy: game.user.name,
-    dice: rollMsg?.rolls?.[0] ? describeRoll(rollMsg.rolls[0]).dice : undefined,
+    dice: d10Results(rollMsg?.rolls),
   };
   if (isActiveGM()) await recordRollResult(result);
   else game.socket.emit(SOCKET, result);
@@ -248,13 +253,15 @@ async function recordRollResult(r) {
   const message = game.messages.get(r.requestId);
   const req = message?.flags?.[MODULE_ID]?.rollRequest;
   if (!req || req.status !== "open" || !Number.isFinite(r.successes)) return;
-  const n = r.successes;
-  const outcome = n < 0 ? "botch" : n === 0 ? "failure" : `${n} success${n === 1 ? "" : "es"}`;
+  const dice = Array.isArray(r.dice) ? r.dice.filter((v) => Number.isInteger(v) && v >= 1 && v <= 10) : [];
+  const { successes: n, outcome } = poolOutcome(r.successes, dice, req.difficulty,
+    { speciality: req.speciality, willpower: !!r.willpower });
   await message.update({
     content: message.content.replace(/<div class="ai-dm-roll-buttons">[\s\S]*?<\/div>/,
       `<p class="ai-dm-roll-done"><i class="fa-solid fa-check"></i> Rolled${r.willpower ? " with Willpower" : ""}: <strong>${esc(outcome)}</strong></p>`),
     [`flags.${MODULE_ID}.rollRequest`]: { ...req, status: "done",
-      result: nonEmpty({ successes: n, outcome, willpower: r.willpower, rolledBy: r.rolledBy, dice: r.dice }) },
+      result: nonEmpty({ successes: n, outcome, willpower: r.willpower, rolledBy: r.rolledBy,
+        dice: dice.length ? dice : undefined, rule: req.rule }) },
   });
   for (const wake of requestWaiters) wake();
 }
@@ -710,6 +717,190 @@ function describeRoll(roll) {
   };
 }
 
+/* ---- World of Darkness dice scoring: the AI never counts dice itself ---- */
+
+/** The table's dice rules: the WoD system's own settings when it's loaded, otherwise plain V20. */
+function wodRules() {
+  const c = game.system.id === "worldofdarkness" ? CONFIG.worldofdarkness ?? {} : {};
+  return {
+    usehandleOnes: c.usehandleOnes ?? true, handleOnes: c.handleOnes ?? 1,
+    usespecialityAddSuccess: c.usespecialityAddSuccess ?? true, specialityAddSuccess: c.specialityAddSuccess ?? 2,
+    usetenAddSuccess: c.usetenAddSuccess ?? false, tenAddSuccess: c.tenAddSuccess ?? 0,
+    specialityAllowBotch: c.specialityAllowBotch ?? true, willpowerBonusDice: c.willpowerBonusDice ?? false,
+    useexplodingDice: c.useexplodingDice ?? false, lowestDifficulty: c.lowestDifficulty ?? 2,
+  };
+}
+
+/** The table's dice rules in plain words, for the AI. */
+function describeWodRules() {
+  const r = wodRules();
+  return [
+    "Each die showing the difficulty or higher is a success.",
+    r.usehandleOnes ? `Each 1 cancels ${r.handleOnes === 1 ? "one success" : `${r.handleOnes} successes`}.` : "1s don't cancel successes.",
+    r.usehandleOnes ? "Botch: no die succeeded and at least one 1 was rolled." : "Botch: at least one 1 and no successes left.",
+    r.usespecialityAddSuccess ? `With a relevant specialty (Ability 4+), each 10 counts as ${r.specialityAddSuccess} successes.` : "Specialties give no extra successes on 10s.",
+    r.usetenAddSuccess ? `Every 10 counts as ${r.tenAddSuccess} successes.` : null,
+    r.useexplodingDice ? "10s are re-rolled for more successes (table setting)." : null,
+    r.willpowerBonusDice ? "Spending Willpower adds 3 dice and the roll can't botch (table setting)."
+      : "Spending Willpower adds one automatic success that 1s can't cancel.",
+    r.specialityAllowBotch ? null : "A roll with a specialty can't botch (table setting).",
+    `Difficulty is ${r.lowestDifficulty}–10.`,
+  ].filter(Boolean);
+}
+
+/** All d10 results from a roll or chat message, as plain numbers. */
+function d10Results(rolls) {
+  return (rolls ?? []).flatMap((roll) => roll.dice.filter((d) => d.faces === 10)
+    .flatMap((d) => d.results.filter((x) => x.active !== false).map((x) => x.result)));
+}
+
+/** Score a WoD pool the way the system's roller does (minus re-rolls). */
+function scoreWoD(results, difficulty, { speciality = false, willpower = false } = {}) {
+  const r = wodRules();
+  difficulty = Math.max(difficulty, r.lowestDifficulty);
+  const canBotch = !(willpower && r.willpowerBonusDice);
+  let successes = willpower && !r.willpowerBonusDice ? 1 : 0;
+  let rolledAny = successes > 0, rolledOne = false;
+  for (const v of results) {
+    if (v === 10) {
+      successes += speciality && r.usespecialityAddSuccess ? r.specialityAddSuccess : r.usetenAddSuccess ? r.tenAddSuccess : 1;
+      rolledAny = true;
+    } else if (v >= difficulty) {
+      successes += 1; rolledAny = true;
+    } else if (v === 1) {
+      if (r.usehandleOnes && canBotch) successes -= r.handleOnes;
+      rolledOne = true;
+    }
+  }
+  if (willpower && !r.willpowerBonusDice && successes < 1) successes = 1;
+  else if (successes < 0) successes = 0;
+  let botch = successes === 0 && canBotch && rolledOne && (r.usehandleOnes ? !rolledAny : true);
+  if (botch && speciality && !r.specialityAllowBotch) botch = false;
+  return { successes, outcome: outcomeText(successes, botch), botch };
+}
+
+const outcomeText = (n, botch) => botch ? "botch" : n <= 0 ? "failure" : `${n} success${n === 1 ? "" : "es"}`;
+
+/**
+ * Outcome of a roll made by the system's roller. It returns successes but reports a botch as 0,
+ * so a 0 is re-checked against the dice.
+ */
+function poolOutcome(successes, dice, difficulty, opts) {
+  const n = Number(successes) || 0;
+  if (n > 0 || !dice?.length) return { successes: n, outcome: outcomeText(n, false) };
+  return { successes: 0, outcome: scoreWoD(dice, difficulty, opts).botch ? "botch" : "failure" };
+}
+
+/**
+ * Validate a roll_dice / roll_public formula. With a difficulty it must be a plain d10 pool ("6d10", or just "6"),
+ * scored by scorePool; success-counting modifiers like "cs>=6" are stripped since they'd ignore 1s.
+ */
+function poolFormula(formula, difficulty) {
+  let f = String(formula ?? "").trim();
+  if (!f) throw new Error("formula is required");
+  // World of Darkness: a d10 pool is never added up, so it must be scored against a difficulty
+  if (game.system.id === "worldofdarkness" && (difficulty === undefined || difficulty === null)) {
+    const pool = f.match(/^\s*(\d+)(?:d10)?(?:cs>=?(\d+))?\s*$/i);
+    if (pool && pool[2]) difficulty = Number(pool[2]); // "6d10cs>=7" means difficulty 7
+    else if (pool) {
+      throw new Error(`World of Darkness dice are never added up. Retry with a difficulty (default 6), e.g. ` +
+        `formula "${pool[1]}d10", difficulty 6; the result comes back as successes, failure or botch.`);
+    }
+  }
+  if (difficulty !== undefined && difficulty !== null) {
+    if (!Number.isInteger(difficulty) || difficulty < 2 || difficulty > 10) throw new Error("difficulty must be 2-10");
+    if (/^\d+$/.test(f)) f = `${f}d10`;
+    f = f.replace(/(\d+d10)(cs|cf)?[<>=]*\d*/gi, "$1");
+    if (!/^\s*\d+d10\s*$/i.test(f)) throw new Error(`With a difficulty, give a plain d10 pool like "6d10" (got "${formula}")`);
+    if (Number(f.match(/\d+/)[0]) > 40) throw new Error("Pool too large (max 40 dice)");
+  }
+  if (!Roll.validate(f)) throw new Error(`Invalid dice formula: ${formula}`);
+  return { formula: f, difficulty };
+}
+
+/** The roll for the AI: a WoD pool with a difficulty is scored, and its meaningless total left out. */
+function rolledResult(roll, difficulty, specialty) {
+  const raw = describeRoll(roll);
+  if (difficulty === undefined || difficulty === null) return raw;
+  const { successes, outcome } = scoreWoD(d10Results([roll]), difficulty, { speciality: !!specialty });
+  return { formula: raw.formula, dice: raw.dice.map((d) => d.results).flat(), difficulty, successes, outcome,
+    rulesApplied: describeWodRules().slice(0, 3).join(" ") };
+}
+
+/**
+ * Compact World of Darkness 20th rules reference, in our own words, one topic at a time so small models
+ * aren't flooded. The table's House Rules journal is always returned alongside and wins on conflict.
+ */
+const WOD_RULES = {
+  dice: () => [
+    "A dice pool is Attribute + Ability, rolled as d10s against a difficulty.",
+    ...describeWodRules(),
+    "How well it went: 1 success marginal, 2 moderate, 3 complete, 4 exceptional, 5+ phenomenal.",
+    "Wound penalties remove dice from the pool (the sheet's roller applies them).",
+    "Never count dice yourself: use roll_pool / request_roll for characters, or roll_dice / roll_public with a difficulty for any other pool.",
+  ],
+  difficulty: () => [
+    "3 easy, 4 routine, 5 straightforward, 6 standard (the default), 7 challenging, 8 difficult, 9 extremely difficult.",
+    "Circumstances raise or lower the difficulty, usually by 1 or 2. It never goes above 10; extra penalties remove dice instead.",
+    "Use bonus dice for help (good tools, aid, preparation) and negative bonus for hindrances.",
+    "If the pool is at least the difficulty and nothing is at stake, the Storyteller may simply let it succeed without a roll.",
+  ],
+  untrained: () => [
+    "Talents (Alertness, Athletics, Brawl, Empathy…): untrained, roll the Attribute alone at the normal difficulty.",
+    "Skills (Drive, Firearms, Melee, Stealth…): untrained, difficulty +1.",
+    "Knowledges (Academics, Investigation, Medicine, Occult…): can't be rolled untrained; the character simply doesn't know.",
+    "roll_pool and request_roll apply these automatically; for a Knowledge the Storyteller allows anyway, pass untrained_ok: true.",
+  ],
+  willpower: () => [
+    ...describeWodRules().filter((l) => /Willpower/.test(l)),
+    "Only one Willpower point per turn for an automatic success, and it must be spent before the roll.",
+    "Willpower can also let a character resist a mental or emotional effect for a turn (Storyteller's call).",
+    "Characters regain Willpower slowly: a point a session, or by acting to their Nature (Storyteller's call).",
+  ],
+  specialty: () => [
+    "An Ability (or Attribute) at 4+ can have a specialty. It only applies when the roll fits it.",
+    ...describeWodRules().filter((l) => /specialty/i.test(l)),
+  ],
+  actions: () => [
+    "Simple action: one roll decides it.",
+    "Extended action: roll repeatedly and add up successes until a target total is reached (the Storyteller sets it, often 5-15); a botch can lose the progress.",
+    "Resisted action: both sides roll; the one with more successes wins by the difference. Ties go to the defender or the status quo.",
+    "Teamwork: helpers roll separately and their successes are added together.",
+    "Multiple actions in one turn: the character splits their effort; the first action's pool loses dice for each extra action, and the later actions lose more.",
+  ],
+  combat: () => [
+    "Turn order: Initiative is Dexterity + Wits + 1d10, highest first.",
+    "Attack: Dexterity + Brawl (unarmed), Dexterity + Melee (hand weapons), Dexterity + Firearms (guns), usually difficulty 6.",
+    "Dodge: Dexterity + Athletics, difficulty 6; each success removes one attack success. Blocking or parrying uses Brawl or Melee.",
+    "Damage: roll the weapon's damage dice (Strength-based for punches, kicks and hand weapons) plus one die per attack success beyond the first, difficulty 6. Damage rolls never botch.",
+    "Typical damage: punch Strength bashing, kick Strength +1 bashing, knife Strength +1 lethal, sword Strength +2 lethal, pistol 4 lethal.",
+    "Soak: roll Stamina at difficulty 6; each success removes one level of damage.",
+    "Then apply what's left with change_health (bashing / lethal / aggravated).",
+  ],
+  damage: () => [
+    "Health levels: Bruised (no penalty), Hurt (-1), Injured (-1), Wounded (-2), Mauled (-2), Crippled (-5), Incapacitated.",
+    "Bashing: fists, falls. Lethal: blades, bullets. Aggravated: fire, sunlight, claws and fangs of supernatural creatures.",
+    "Mortals soak only bashing damage. Vampires soak bashing and lethal with Stamina; aggravated only with Fortitude.",
+    "A vampire reduced past Incapacitated by bashing or lethal damage falls into torpor; aggravated damage can destroy them.",
+  ],
+  healing: () => [
+    "Vampires: spend 1 blood point to heal one level of bashing or lethal damage (about one per turn, outside combat or as their action).",
+    "Aggravated damage heals far slower for vampires: several blood points and a full day's rest per level.",
+    "Mortals heal naturally over days or weeks depending on how badly hurt; medical help (Intelligence + Medicine) speeds it.",
+  ],
+};
+
+/** The GM's house rules journal, if set and present. */
+function readHouseRules() {
+  const name = game.settings.get(MODULE_ID, "houseRulesJournal")?.trim();
+  if (!name) return null;
+  const entry = findDoc(game.journal, name);
+  if (!entry || !canSee(entry)) return null;
+  const text = entry.pages.contents.filter((p) => canSee(p)).sort((a, b) => a.sort - b.sort)
+    .map((p) => `## ${p.name}\n${pageText(p)}`).join("\n\n");
+  return { title: entry.name, text: truncate(text, 3000) };
+}
+
 const SYSTEM_ADAPTERS = {
   worldofdarkness: summarizeWoD,
 };
@@ -1111,7 +1302,7 @@ function npcJournal(a) {
 }
 
 /** WoD PC actor + Attribute/Ability lookup shared by roll_pool and request_roll. */
-function resolvePool(toolName, actor, attribute, ability, difficulty, bonus) {
+function resolvePool(toolName, actor, attribute, ability, difficulty, bonus, untrainedOk = false) {
   if (game.system.id !== "worldofdarkness") throw new Error(`${toolName} is for World of Darkness; use roll_public / roll_dice instead`);
   const a = requireActor(actor);
   if (a.type !== "PC" || !a.api) {
@@ -1143,7 +1334,27 @@ function resolvePool(toolName, actor, attribute, ability, difficulty, bonus) {
     }
   }
   const what = [attr && loc(attr.label, attrKey), abilityItem?.name].filter(Boolean).join(" + ");
-  return { a, attrKey, abilityItem, what };
+
+  // Untrained Abilities (V20): the system's roller doesn't apply these, so the module does
+  let rule;
+  if (abilityItem && !(Number(abilityItem.system?.value) > 0)) {
+    const kind = String(abilityItem.system?.type ?? "").split(".").pop();
+    if (kind === "talent") {
+      rule = `Untrained Talent (${abilityItem.name}): rolls the Attribute alone, no penalty.`;
+    } else if (kind === "skill") {
+      const raised = Math.min(difficulty + 1, 10);
+      rule = `Untrained Skill (${abilityItem.name}): difficulty +1 (${difficulty} → ${raised}).`;
+      difficulty = raised;
+    } else if (kind === "knowledge") {
+      if (!untrainedOk) {
+        throw new Error(`${a.name} has no dots in ${abilityItem.name}, a Knowledge: under V20 it can't be rolled untrained. ` +
+          "Say the character doesn't know, or, if the Storyteller allows a try, retry with untrained_ok: true.");
+      }
+      rule = `Untrained Knowledge (${abilityItem.name}): rolled only because the Storyteller allowed it.`;
+    }
+  }
+  const speciality = !!abilityItem && Number(abilityItem.system?.value) >= 4 && !!abilityItem.system?.speciality;
+  return { a, attrKey, abilityItem, what, difficulty, rule, speciality };
 }
 
 /** Drop a label that only repeats the pool (e.g. "The Man's Wits + Investigation"): it adds nothing on the card. */
@@ -1172,7 +1383,26 @@ const TOOLS = {
       },
       visibility: game.settings.get(MODULE_ID, "visibility"),
       campaignBrief: readBrief(),
+      ...(game.system.id === "worldofdarkness" ? { rulesPrimer: [
+        "Dice: pools of d10s (Attribute + Ability) against a difficulty, 6 by default.",
+        ...describeWodRules().slice(0, 3),
+        "Never count dice or invent rules: roll_pool / request_roll for characters, roll_dice / roll_public with a difficulty for other pools. Results come back already scored.",
+        `For any other rule call get_rules (topics: ${Object.keys(WOD_RULES).join(", ")}). House rules from the GM always win.`,
+      ] } : {}),
     };
+  },
+
+  async get_rules({ topic }) {
+    const houseRules = readHouseRules() ?? undefined;
+    if (game.system.id !== "worldofdarkness") {
+      return nonEmpty({ houseRules, note: `No built-in rules summary for ${game.system.title}. Use search_compendiums for the rules, and the house rules above.` });
+    }
+    const t = String(topic ?? "").toLowerCase().replace(/[^a-z]/g, "");
+    const key = Object.keys(WOD_RULES).find((k) => k === t)
+      ?? Object.keys(WOD_RULES).find((k) => t && (k.startsWith(t) || t.startsWith(k)));
+    if (!key) return nonEmpty({ topics: Object.keys(WOD_RULES), houseRules, note: "Pick a topic." });
+    return nonEmpty({ topic: key, rules: WOD_RULES[key](), houseRules,
+      note: houseRules ? "Where the house rules disagree with this summary, the house rules win." : undefined });
   },
 
   async get_campaign_brief() {
@@ -1328,11 +1558,11 @@ const TOOLS = {
       }));
   },
 
-  async roll_dice({ formula, label }) {
-    if (!formula?.trim()) throw new Error("formula is required");
-    if (!Roll.validate(formula)) throw new Error(`Invalid dice formula: ${formula}`);
+  async roll_dice({ formula, label, difficulty, specialty = false }) {
+    ({ formula, difficulty } = poolFormula(formula, difficulty));
     const roll = await new Roll(formula).evaluate();
-    return { label, ...describeRoll(roll), note: "Rolled privately; nothing was posted to chat." };
+    return { label, ...rolledResult(roll, difficulty, specialty),
+      note: "Rolled privately; nothing was posted to chat." };
   },
 
   async get_item({ actor, item }) {
@@ -1458,21 +1688,26 @@ const TOOLS = {
     return result;
   },
 
-  async roll_public({ formula, label, speaker }) {
-    if (!Roll.validate(formula ?? "")) throw new Error(`Invalid dice formula: ${formula}`);
+  async roll_public({ formula, label, speaker, difficulty, specialty = false }) {
+    ({ formula, difficulty } = poolFormula(formula, difficulty));
     const sp = speakerFor(speaker);
-    return runWrite("chat", "roll_public", `Roll ${formula}${label ? ` (${label})` : ""} in chat as ${sp.alias ?? speaker ?? "Storyteller"}`,
+    const diff = isNum(difficulty) ? ` at difficulty ${difficulty}` : "";
+    return runWrite("chat", "roll_public", `Roll ${formula}${diff}${label ? ` (${label})` : ""} in chat as ${sp.alias ?? speaker ?? "Storyteller"}`,
       async (undo) => {
         const roll = await new Roll(formula).evaluate();
-        const msg = await roll.toMessage({ speaker: sp, flavor: label });
+        const result = rolledResult(roll, difficulty, specialty);
+        const flavor = [label, result.outcome && `Difficulty ${difficulty}: ${result.outcome}`].filter(Boolean).join(" — ");
+        const msg = await roll.toMessage({ speaker: sp, flavor: flavor || undefined });
         undo.push({ op: "delete", uuid: msg.uuid });
-        return describeRoll(roll);
+        return result;
       });
   },
 
   /** Ask a player to roll their own character's pool: posts a card with Roll buttons; results come back via get_player_requests. */
-  async request_roll({ actor, attribute, ability, difficulty = 6, bonus = 0, label, private: priv = false }) {
-    const { a, attrKey, abilityItem, what } = resolvePool("request_roll", actor, attribute, ability, difficulty, bonus);
+  async request_roll({ actor, attribute, ability, difficulty = 6, bonus = 0, label, private: priv = false, untrained_ok = false }) {
+    const pool = resolvePool("request_roll", actor, attribute, ability, difficulty, bonus, untrained_ok);
+    const { a, attrKey, abilityItem, what, rule, speciality } = pool;
+    difficulty = pool.difficulty;
     label = usefulLabel(label, a, what);
     const players = game.users.filter((u) => !u.isGM && a.testUserPermission(u, "OWNER"));
     if (!players.length) throw new Error(`No player owns ${a.name}. Use roll_pool to roll for them.`);
@@ -1488,15 +1723,16 @@ const TOOLS = {
           content: `<div class="ai-dm-roll-request">
             <p><i class="fa-solid fa-dice-d10"></i> <strong>${esc(a.name)}</strong>, roll <strong>${esc(what)}</strong> (${esc(dice)})</p>
             ${label ? `<p><em>${esc(label)}</em></p>` : ""}
+            ${rule ? `<p style="font-size:.85em;opacity:.8">${esc(rule)}</p>` : ""}
             <div class="ai-dm-roll-buttons"><button type="button" data-ai-dm-roll="roll"><i class="fa-solid fa-dice"></i> Roll</button>${hasWillpower
               ? `<button type="button" data-ai-dm-roll="wp"><i class="fa-solid fa-fire"></i> Roll + Willpower</button>` : ""}</div>
           </div>`,
           ...(priv ? { whisper: [...new Set([...players.map((u) => u.id), ...gmIds])] } : {}),
           flags: { [MODULE_ID]: { rollRequest: { actorId: a.id, attrKey, abilityId: abilityItem?.id ?? null,
-            difficulty, bonus, label, what, status: "open" } } },
+            difficulty, bonus, label, what, rule, speciality, status: "open" } } },
         });
         undo.push({ op: "delete", uuid: msg.uuid });
-        return { requestId: msg.id,
+        return { requestId: msg.id, rule,
           note: "The player rolls when ready. Get the result with get_player_requests (wait_seconds up to 100); it arrives under rollResults." };
       });
   },
@@ -1505,8 +1741,10 @@ const TOOLS = {
    * World of Darkness dice pool: Attribute + Ability at a difficulty, using the system's own roller
    * for PC actors (wound penalty, specialty, botch, chat card), or the same V20 rules for older actor types.
    */
-  async roll_pool({ actor, attribute, ability, difficulty = 6, bonus = 0, use_willpower = false, label }) {
-    const { a, attrKey, abilityItem, what } = resolvePool("roll_pool", actor, attribute, ability, difficulty, bonus);
+  async roll_pool({ actor, attribute, ability, difficulty = 6, bonus = 0, use_willpower = false, label, untrained_ok = false }) {
+    const pool = resolvePool("roll_pool", actor, attribute, ability, difficulty, bonus, untrained_ok);
+    const { a, attrKey, abilityItem, what, rule, speciality } = pool;
+    difficulty = pool.difficulty;
     label = usefulLabel(label, a, what);
     const category = use_willpower ? "resources" : "chat";
     return runWrite(category, "roll_pool",
@@ -1533,12 +1771,11 @@ const TOOLS = {
         const wpNow = findAdvantage(game.actors.get(a.id), "willpower")?.system.temporary;
         if (wpItem && wpNow !== wpBefore) undo.push({ op: "update", uuid: wpItem.uuid, data: { "system.temporary": wpBefore } });
 
-        const dice = message?.rolls?.[0] ? describeRoll(message.rolls[0]).dice : undefined;
-        const n = Number(successes);
+        const dice = d10Results(message?.rolls);
+        const scored = poolOutcome(successes, dice, difficulty, { speciality, willpower: use_willpower });
         return nonEmpty({
-          pool: what, difficulty, successes,
-          outcome: n < 0 ? "botch" : n === 0 ? "failure" : `${n} success${n === 1 ? "" : "es"}`,
-          dice, willpowerSpent: use_willpower || undefined,
+          pool: what, difficulty, ...scored, rule,
+          dice: dice.length ? dice : undefined, willpowerSpent: use_willpower || undefined,
         });
       });
   },

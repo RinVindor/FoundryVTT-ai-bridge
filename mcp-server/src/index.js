@@ -81,7 +81,12 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.8.0" });
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.9.0" }, {
+  instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has the game system, " +
+    "the GM's campaign brief and, for World of Darkness, the dice rules. Never count dice or invent rules yourself: " +
+    "roll with roll_pool / request_roll (characters) or roll_dice / roll_public with a difficulty (any other pool); " +
+    "results come back scored. Look rules up with get_rules. In World of Darkness, dice are never added into a total.",
+});
 
 /**
  * BRIDGE_TOOLSET=core exposes a smaller set of tools; small local models pick tools
@@ -90,7 +95,7 @@ const server = new McpServer({ name: "ai-dm-bridge", version: "0.8.0" });
 const TOOLSET = (process.env.BRIDGE_TOOLSET ?? "full").toLowerCase();
 const CORE_TOOLS = new Set([
   "get_world_info", "search_journals", "read_journal", "list_actors", "get_actor_summary",
-  "get_combat_state", "get_recent_chat", "roll_dice", "get_player_requests", "get_npc_profile",
+  "get_combat_state", "get_recent_chat", "roll_dice", "get_player_requests", "get_npc_profile", "get_rules",
   "post_chat", "roll_public", "roll_pool", "request_roll", "change_health", "adjust_resource", "write_journal", "undo_last_action",
 ]);
 
@@ -109,8 +114,13 @@ function tool(name, description, inputSchema, { write = false, timeoutMs } = {})
 
 tool("get_world_info",
   "Call this FIRST in every chat. Returns the game system, world name, and the GM's campaign brief " +
-  "(setting, tone, house rules, plot threads). Follow the brief; if it is missing, offer to draft one.",
+  "(setting, tone, house rules, plot threads), plus a dice rules primer for World of Darkness. Follow the brief; if it is missing, offer to draft one.",
   {});
+
+tool("get_rules",
+  "Look up a game rule before ruling on it, instead of guessing. World of Darkness topics: dice, difficulty, untrained, " +
+  "willpower, specialty, actions, combat, damage, healing. Always includes the GM's House Rules journal, which wins over the summary.",
+  { topic: z.string().optional().describe("e.g. 'dice', 'combat', 'untrained'. Omit to list topics.") });
 
 tool("get_campaign_brief",
   "Re-read the GM's campaign brief in full (longer than the copy in get_world_info).",
@@ -175,10 +185,13 @@ tool("get_recent_chat",
   { limit: z.number().int().min(1).max(50).optional().describe("How many recent messages (default 15)") });
 
 tool("roll_dice",
-  "Roll dice privately (not posted to chat) and get each die result. Uses Foundry dice syntax: '1d20+5', '2d6', " +
-  "World of Darkness pools '6d10cs>=6' (count successes at difficulty 6), keep highest '4d6kh3'.",
+  "Roll dice privately (not posted to chat). For a World of Darkness pool give formula '5d10' (or just '5') and a difficulty: " +
+  "the result comes back scored (successes, 1s cancelling, botch) by the table's own dice rules. Don't count dice yourself. " +
+  "Other systems: Foundry syntax like '1d20+5' or '4d6kh3'.",
   {
-    formula: z.string().describe("Dice formula, e.g. '5d10cs>=6'"),
+    formula: z.string().describe("Dice formula, e.g. '5d10' or '1d20+5'"),
+    difficulty: z.number().int().min(2).max(10).optional().describe("WoD difficulty: scores the d10 pool"),
+    specialty: z.boolean().optional().describe("WoD: a relevant specialty applies (10s count extra)"),
     label: z.string().optional().describe("What the roll is for, echoed back"),
   });
 
@@ -242,19 +255,22 @@ tool("request_roll",
     bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-)"),
     label: z.string().optional().describe("What the roll is for, shown on the card"),
     private: z.boolean().optional().describe("Only that player and the GM see the card"),
+    untrained_ok: z.boolean().optional().describe("Only if the Storyteller allows rolling a Knowledge the character has no dots in"),
   }, W);
 
 tool("roll_public",
   "Roll dice visibly in the Foundry chat (e.g. an NPC's attack). For a secret roll use roll_dice." + WRITE_NOTE,
   {
-    formula: z.string().describe("Dice formula, e.g. '7d10cs>=6' or '1d20+4'"),
+    formula: z.string().describe("Dice formula, e.g. '7d10' (with difficulty) or '1d20+4'"),
+    difficulty: z.number().int().min(2).max(10).optional().describe("WoD difficulty: the pool is scored and the outcome shown in chat"),
+    specialty: z.boolean().optional().describe("WoD: a relevant specialty applies"),
     label: z.string().optional().describe("Shown above the roll, e.g. 'Jimbob attacks with a knife'"),
     speaker: z.string().optional().describe("Actor name who rolls"),
   }, W);
 
 tool("roll_pool",
   "World of Darkness: roll an actor's dice pool (Attribute + Ability) at a difficulty, the way the character sheet does: " +
-  "wound penalties, specialties and botches are applied and the roll is shown in chat. Prefer this over roll_public " +
+  "wound penalties, specialties, botches and untrained-Ability rules are applied and the roll is shown in chat. Prefer this over roll_public " +
   "for character actions in WoD. Returns successes and the outcome (botch / failure / N successes)." + WRITE_NOTE,
   {
     actor: z.string().describe("Actor name or ID"),
@@ -263,6 +279,7 @@ tool("roll_pool",
     difficulty: z.number().int().min(2).max(10).optional().describe("Default 6"),
     bonus: z.number().int().optional().describe("Extra dice (+) or a dice penalty (-) from circumstances"),
     use_willpower: z.boolean().optional().describe("Spend 1 Willpower for an automatic success"),
+    untrained_ok: z.boolean().optional().describe("Only if the Storyteller allows rolling a Knowledge the character has no dots in"),
     label: z.string().optional().describe("What the roll is for, e.g. 'leaping the alley gap'"),
   }, W);
 
