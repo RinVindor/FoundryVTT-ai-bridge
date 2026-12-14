@@ -302,6 +302,12 @@ export default {
 
   /* ---- resolve_attack: the system's own attack (hit roll, damage, DR, Break Gauge) ---- */
 
+  /** Land speed in squares; system.speed is already reduced for Slowed, Grabbed, encumbrance and injuries. */
+  speed(actor) {
+    const v = actor?.system?.speed?.land;
+    return isNum(v) ? v : null;
+  },
+
   attack(attacker, target, { weapon }) {
     const weapons = attacker.items.filter((i) => ["weapon", "naturalAttack"].includes(i.type));
     if (!weapons.length) throw new Error(`${attacker.name} has no weapons or natural attacks.`);

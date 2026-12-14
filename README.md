@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.13)
+# AI DM Bridge (v0.14)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -21,6 +21,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `get_npc_profile` | An NPC's personality, motives and voice: from the actor sheet first (WoD concept, nature, demeanor, background, notes), then a journal page named after them |
 | `get_actor_raw` | Raw actor data / owned items by type, for systems without an adapter (GM view only) |
 | `list_scenes` / `get_current_scene` | Scenes, tokens present, map notes |
+| `get_battlefield` | Battle map: each token's square, side, health; squares to every other token (1 = adjacent), line of sight and cover, from whoever's turn it is |
 
 **Level 2: combat assistant / rules lawyer**
 | Tool | Purpose |
@@ -45,6 +46,7 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `set_condition` | conditions | Add/remove status effects |
 | `write_journal` | journal | Create or append journals, always in the **AI DM** folder. `[secret]…[/secret]` becomes a Secret block |
 | `advance_combat` | combat | next_turn / previous_turn / next_round / start |
+| `move_token` | movement | Move an NPC toward / away from a token or to a square, around walls and tokens, within its speed (Last Arc: land speed). Never PCs |
 | `undo_last_action` | (original's) | Undo the latest or a specific change |
 | `log_event` | journal | One story beat (NPC met, decision, clue) into the session log |
 | `get_recap` | read | Last session(s) and this one so far, from the **AI Session Log** journal, for a "previously on…" |
@@ -225,7 +227,7 @@ Get-NetTCPConnection -LocalPort 7777 | Select-Object State, RemotePort, OwningPr
 | `BRIDGE_TOKEN` | *(empty = no auth; set one!)* |
 | `BRIDGE_PORT` | `7777` |
 | `BRIDGE_HOST` | `127.0.0.1` |
-| `BRIDGE_TOOLSET` | `full` (26 tools) or `core` (15 essentials; better for small models) |
+| `BRIDGE_TOOLSET` | `full` (36 tools) or `core` (26 essentials; better for small models) |
 | `BRIDGE_TIMEOUT_MS` | `15000` (read tools) |
 | `BRIDGE_WRITE_TIMEOUT_MS` | `125000` (write tools; covers the 120s approval). Keep your AI client's request timeout above it |
 

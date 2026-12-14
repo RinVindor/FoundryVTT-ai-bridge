@@ -22,6 +22,7 @@
  *   resource(actor, name, delta) -> { summary, apply(undo) }, or null if unsupported
  *   attack(attacker, target, { weapon, ability, damage, damageType, difficulty }) -> { summary, apply(undo) },
  *                               a whole attack in one step (resolve_attack), or null if unsupported
+ *   speed(actor) -> squares the actor can move in one turn (move_token), or null if the system has none
  */
 
 import { isNum, nonEmpty, stripHtml, truncate } from "../util.js";
@@ -115,4 +116,5 @@ export default {
   resource: () => null,
 
   attack: () => null,
+  speed: () => null,
 };

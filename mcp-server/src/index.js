@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.13.0" }, {
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.14.0" }, {
   instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has your standing " +
     "instructions (storytellerInstructions, follow them), the game system, the GM's campaign brief and a rules primer " +
     "where the game system has one. Never count dice or invent rules yourself; look rules up with get_rules.",
@@ -95,7 +95,7 @@ const TOOLSET = (process.env.BRIDGE_TOOLSET ?? "full").toLowerCase();
 const CORE_TOOLS = new Set([
   "get_world_info", "search_journals", "read_journal", "list_actors", "get_actor_summary",
   "get_combat_state", "get_recent_chat", "roll_dice", "get_player_requests", "get_npc_profile", "get_rules", "get_recap", "log_event",
-  "post_chat", "roll_public", "roll_pool", "request_roll", "resolve_attack", "deal_damage", "heal", "adjust_resource", "write_journal", "undo_last_action",
+  "post_chat", "roll_public", "roll_pool", "request_roll", "resolve_attack", "deal_damage", "heal", "get_battlefield", "move_token", "advance_combat", "adjust_resource", "write_journal", "undo_last_action",
 ]);
 
 function tool(name, description, inputSchema, { write = false, timeoutMs } = {}) {
@@ -104,7 +104,7 @@ function tool(name, description, inputSchema, { write = false, timeoutMs } = {})
   server.registerTool(name, { description, inputSchema, annotations }, async (args) => {
     try {
       const result = await callFoundry(name, args ?? {}, timeoutMs ?? (write ? WRITE_TIMEOUT_MS : TIMEOUT_MS));
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 1) }] };
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text", text: `Error: ${e.message}` }] };
     }
@@ -175,6 +175,12 @@ tool("get_current_scene",
   {});
 
 /* ---------------- Level 2: combat assistant ---------------- */
+
+tool("get_battlefield",
+  "See the battle map: every token's square, side (friendly/hostile), health, and from one token the distance to each other token " +
+  "in squares (1 = adjacent), line of sight and cover. It measures from whoever's turn it is unless you name a focus token. " +
+  "Call it before deciding what an NPC does on its turn.",
+  { focus: z.string().optional().describe("Token to measure from (default: the one whose turn it is)") });
 
 tool("get_combat_state",
   "Get the current combat: round, whose turn it is, initiative order, and each combatant's health/damage, resource pools and conditions.",
@@ -343,6 +349,18 @@ tool("write_journal",
 tool("advance_combat",
   "Move the combat tracker: next_turn, previous_turn, next_round, or start." + WRITE_NOTE,
   { action: z.enum(["next_turn", "previous_turn", "next_round", "start"]).optional().describe("Default next_turn") }, W);
+
+tool("move_token",
+  "Move an NPC's token on the map. It finds a path around walls and other tokens and stops within the actor's speed. " +
+  "Give exactly one of: toward (a token: stops next to it), away_from (a token), or to (a square from get_battlefield). " +
+  "Never for a player's character." + WRITE_NOTE,
+  {
+    token: z.string().describe("Token name as get_battlefield lists it, e.g. 'Bandit 2'"),
+    toward: z.string().optional().describe("Token to move next to"),
+    away_from: z.string().optional().describe("Token to move away from"),
+    to: z.object({ col: z.number().int(), row: z.number().int() }).optional().describe("Square to move to"),
+    squares: z.number().int().min(1).max(30).optional().describe("Move at most this many squares (default: the actor's speed)"),
+  }, W);
 
 tool("undo_last_action",
   "Undo the AI's most recent change (or a specific one by action_id from get_ai_action_log). Use it right away after a mistake.",

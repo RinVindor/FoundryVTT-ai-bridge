@@ -68,6 +68,26 @@ if (attacker) {
   check("roll labelled as attack is refused", /resolve_attack/.test(r), r);
 }
 
+// Battlefield: read the map from the attacker, step away from the target, undo
+if (attacker) {
+  r = await call("get_battlefield", { focus: attacker });
+  let map; try { map = JSON.parse(r); } catch { map = null; }
+  check("get_battlefield", map?.tokens?.length > 0, r);
+  const tgt = map?.tokens?.find((t) => t.name === target || t.actor === target);
+  check("battlefield measures attacker → target", tgt?.squaresAway >= 1, tgt ?? r);
+  if (tgt) console.log(`      ${target}: ${tgt.squaresAway} squares, cover ${tgt.cover}`);
+  r = await call("move_token", { token: attacker, away_from: target, squares: 1 });
+  check("move_token 1 square away", /"squaresMoved": ?1\b/.test(r) || /"moved": ?false/.test(r), r);
+  if (/"squaresMoved"/.test(r)) {
+    r = await call("undo_last_action", {});
+    check("undo move", !isErr(r), r);
+    const back = JSON.parse(await call("get_battlefield", { focus: attacker })).tokens.find((t) => t.name === target || t.actor === target);
+    check("attacker back on its square", back?.squaresAway === tgt?.squaresAway, back);
+  }
+  r = await call("move_token", { token: attacker, toward: "Nobody At All" });
+  check("move_token unknown token refused", isErr(r) || /No token called/.test(r), r);
+}
+
 const after = await call("get_actor_summary", { id: target });
 check("target unchanged overall", after === before, `before:\n${before}\nafter:\n${after}`);
 
