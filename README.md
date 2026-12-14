@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.12)
+# AI DM Bridge (v0.13)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -46,7 +46,13 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `write_journal` | journal | Create or append journals, always in the **AI DM** folder. `[secret]…[/secret]` becomes a Secret block |
 | `advance_combat` | combat | next_turn / previous_turn / next_round / start |
 | `undo_last_action` | (original's) | Undo the latest or a specific change |
+| `log_event` | journal | One story beat (NPC met, decision, clue) into the session log |
+| `get_recap` | read | Last session(s) and this one so far, from the **AI Session Log** journal, for a "previously on…" |
 | `get_ai_action_log`, `get_permissions` | read | What the AI changed; what it's allowed to do |
+
+### Session log
+
+Every change the AI makes, player roll results, undos and its `log_event` story beats are written to **AI Session Log** (GM-only, in the AI DM folder), one page per session. A new page starts after a 6-hour break. `get_recap` reads it back so a fresh chat can pick up where you left off.
 
 ### Players talking to the AI
 Players type `/st I search the desk for letters` in Foundry chat (everyone sees it), or `/stw …` for a
@@ -235,9 +241,11 @@ cd mcp-server
 node test/live-l1.mjs   # read tools
 node test/live-l2.mjs   # combat / dice / chat / compendiums (start a combat first)
 node test/live-l3.mjs   # write tools; answer the approval dialogs in Foundry as the script prints
+node test/smoke.mjs "<attacker>" "<target>" [weapon]   # pass/fail check of logging, damage, attack + undo
 ```
 `live-l3.mjs` posts a chat line and creates a "Session Log (test)" journal, and expects actors named
 "The Man" and "Jimbob"; edit the names for your world.
+`smoke.mjs` leaves the target as it found it (it undoes its own changes); it posts one chat line and two log entries.
 `node test/toolsets.mjs` needs no Foundry and lists the tools for each `BRIDGE_TOOLSET`.
 
 ## Releasing

@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.12.0" }, {
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.13.0" }, {
   instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has your standing " +
     "instructions (storytellerInstructions, follow them), the game system, the GM's campaign brief and a rules primer " +
     "where the game system has one. Never count dice or invent rules yourself; look rules up with get_rules.",
@@ -94,7 +94,7 @@ const server = new McpServer({ name: "ai-dm-bridge", version: "0.12.0" }, {
 const TOOLSET = (process.env.BRIDGE_TOOLSET ?? "full").toLowerCase();
 const CORE_TOOLS = new Set([
   "get_world_info", "search_journals", "read_journal", "list_actors", "get_actor_summary",
-  "get_combat_state", "get_recent_chat", "roll_dice", "get_player_requests", "get_npc_profile", "get_rules",
+  "get_combat_state", "get_recent_chat", "roll_dice", "get_player_requests", "get_npc_profile", "get_rules", "get_recap", "log_event",
   "post_chat", "roll_public", "roll_pool", "request_roll", "resolve_attack", "deal_damage", "heal", "adjust_resource", "write_journal", "undo_last_action",
 ]);
 
@@ -233,7 +233,7 @@ tool("get_player_requests",
   }, { timeoutMs: 120000 });
 
 tool("post_chat",
-  "Post narration or dialogue to the Foundry chat, as the Storyteller or as a named NPC/actor." + WRITE_NOTE,
+  "Post narration or dialogue to the Foundry chat, as the Storyteller or as a named NPC/actor. This is the only way players see your narration: your replies here reach the GM alone." + WRITE_NOTE,
   {
     text: z.string().describe("What to say. Blank lines separate paragraphs."),
     speaker: z.string().optional().describe("Actor name to speak as (omit for the Storyteller)"),
@@ -347,6 +347,16 @@ tool("advance_combat",
 tool("undo_last_action",
   "Undo the AI's most recent change (or a specific one by action_id from get_ai_action_log). Use it right away after a mistake.",
   { action_id: z.string().optional() }, W);
+
+tool("get_recap",
+  "What happened in earlier sessions (and this one so far), from the automatic session log: changes, rolls, attacks and story beats. " +
+  "Call it at the start of a session or when asked what happened before.",
+  { sessions: z.number().int().min(1).max(5).optional().describe("How many earlier sessions, default 1") });
+
+tool("log_event",
+  "Record one story beat in the session log for later recaps: an NPC met, a decision, a discovery, a clue, a promise. " +
+  "Changes and rolls are logged automatically; don't log those. One short line, past tense.",
+  { text: z.string().describe("e.g. 'The party agreed to find O'Donald's missing brother for 50 gold.'") });
 
 tool("get_ai_action_log",
   "List the AI's recent changes to the game, with ids for undo_last_action.",

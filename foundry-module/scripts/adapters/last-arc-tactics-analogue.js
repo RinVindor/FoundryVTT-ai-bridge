@@ -328,6 +328,8 @@ export default {
         const previous = [...game.user.targets];
         const messages = [];
         const hookId = Hooks.on("createChatMessage", (m) => messages.push(m));
+        // Read before the roll: a hit can raise the Break Gauge, whose penalty lowers Reflex.
+        const reflexBefore = target.system.defences?.reflex?.total;
         let roll;
         try {
           token.setTarget(true, { releaseOthers: true, groupSelection: false });
@@ -349,7 +351,8 @@ export default {
         return nonEmpty({
           weapon: item.name,
           attack: roll.total, natural: roll.dice?.[0]?.total,
-          targetReflex: target.system.defences?.reflex?.total,
+          targetReflex: reflexBefore,
+          reflexNow: target.system.defences?.reflex?.total !== reflexBefore ? target.system.defences?.reflex?.total : undefined,
           hpLost: lost, hp: hpNow ? `${hpNow.value}/${hpNow.max}` : undefined,
           breakGauge: gauge !== before["system.breakGauge.value"] ? `${before["system.breakGauge.value"]} → ${gauge}` : undefined,
           chat: log.length ? log : undefined,
