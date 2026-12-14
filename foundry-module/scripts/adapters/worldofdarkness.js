@@ -232,6 +232,32 @@ function findAdvantage(actor, name) {
     ?? advs.find((i) => n.startsWith(norm(i.name).slice(0, 5)));
 }
 
+/* ---------------- Combat helpers for resolve_attack ---------------- */
+
+/** Who soaks what (V20): mortals soak bashing; vampires bashing and lethal (aggravated with Fortitude only); shifters everything. */
+function soakPool(actor, type) {
+  const s = actor.system;
+  const stamina = Number(s.attributes?.stamina?.total || s.attributes?.stamina?.value) || 0;
+  const splat = norm(actor.items.find((i) => i.type === "Splat")?.name ?? "");
+  const fortitude = Number(actor.items.find((i) => i.type === "Power" && norm(i.name) === "fortitude")?.system?.value) || 0;
+  if (/vampire/.test(splat)) {
+    if (type === "aggravated") return { dice: fortitude, what: fortitude ? `Fortitude ${fortitude}` : "no Fortitude: aggravated can't be soaked" };
+    return { dice: stamina + fortitude, what: `Stamina ${stamina}${fortitude ? ` + Fortitude ${fortitude}` : ""}` };
+  }
+  if (/werewolf|changingbreed|shifter|fera/.test(splat)) return { dice: stamina, what: `Stamina ${stamina}` };
+  if (type !== "bashing") return { dice: 0, what: `a mortal can't soak ${type}` };
+  return { dice: stamina, what: `Stamina ${stamina}` };
+}
+
+/** Roll a d10 pool at difficulty 6 to chat (damage and soak rolls never botch). */
+async function rollD10s(n, flavor, actor, undo) {
+  const roll = await new Roll(`${n}d10`).evaluate();
+  const msg = await roll.toMessage({ speaker: ChatMessage.getSpeaker({ actor }), flavor: `${flavor}, difficulty 6` });
+  if (msg) undo.push({ op: "delete", uuid: msg.uuid });
+  const dice = dieResults([roll], 10);
+  return { successes: scoreWoD(dice, 6).successes, dice };
+}
+
 /* ---------------- Rules summary (our own words, one topic at a time) ---------------- */
 
 const RULES = {
@@ -278,7 +304,7 @@ const RULES = {
     "Damage: roll the weapon's damage dice (Strength-based for punches, kicks and hand weapons) plus one die per attack success beyond the first, difficulty 6. Damage rolls never botch.",
     "Typical damage: punch Strength bashing, kick Strength +1 bashing, knife Strength +1 lethal, sword Strength +2 lethal, pistol 4 lethal.",
     "Soak: roll Stamina at difficulty 6; each success removes one level of damage.",
-    "Then apply what's left with change_health (bashing / lethal / aggravated).",
+    "resolve_attack does all of this in one step (attack, damage, soak, apply). Apply other damage with deal_damage and healing with heal (bashing / lethal / aggravated).",
   ],
   damage: () => [
     "Health levels: Bruised (no penalty), Hurt (-1), Injured (-1), Wounded (-2), Mauled (-2), Crippled (-5), Incapacitated.",
@@ -471,7 +497,7 @@ export default {
       }
       const undo = [];
       if (message) undo.push({ op: "delete", uuid: message.uuid });
-      const wpNow = findAdvantage(game.actors.get(a.id), "willpower")?.system.temporary;
+      const wpNow = findAdvantage(a, "willpower")?.system.temporary;
       if (wpItem && wpNow !== wpBefore) undo.push({ op: "update", uuid: wpItem.uuid, data: { "system.temporary": wpBefore } });
       return { successes: Number(successes), dice: dieResults(message?.rolls, 10), undo };
     },
@@ -488,7 +514,7 @@ export default {
     },
   },
 
-  /* ---- change_health ---- */
+  /* ---- deal_damage / heal ---- */
 
   health(a, amount, damageType) {
     const s = a.system;
@@ -501,7 +527,7 @@ export default {
       const before = { bashing: d.bashing || 0, lethal: d.lethal || 0, aggravated: d.aggravated || 0 };
       const levels = Object.values(s.health).reduce((n, v) => n + (isNum(v?.total) ? v.total : 0), 0);
       if (amount < 0 && !before[type]) {
-        throw new Error(`No change possible: ${a.name} has no ${type} damage to heal. A negative amount heals; for damage use a positive amount (${-amount}).`);
+        throw new Error(`No change possible: ${a.name} has no ${type} damage to heal.`);
       }
       return {
         summary: `${a.name} ${amount > 0 ? `takes ${amount} ${type}` : `heals ${-amount} ${type}`} damage ` +
@@ -521,8 +547,7 @@ export default {
     const before = d[type] || 0;
     const after = Math.max(0, Math.min(before + amount, maxLevels - totalOther));
     if (after === before) {
-      throw new Error(`No change possible: ${a.name} has ${before} ${type} and ${maxLevels} health levels total` +
-        (amount < 0 ? `. A negative amount heals; for damage use a positive amount (${-amount}).` : ""));
+      throw new Error(`No change possible: ${a.name} has ${before} ${type} and ${maxLevels} health levels total`);
     }
     const verb = after > before ? `takes ${after - before} ${type}` : `heals ${before - after} ${type}`;
     return {
@@ -531,6 +556,43 @@ export default {
         undo.push({ op: "update", uuid: a.uuid, data: { [`system.health.damage.${type}`]: before } });
         await a.update({ [`system.health.damage.${type}`]: after });
         return {};
+      },
+    };
+  },
+
+  /* ---- resolve_attack: attack roll, damage roll, soak, apply ---- */
+
+  attack(attacker, target, { weapon, ability, damage, damageType, difficulty }) {
+    const type = String(damageType ?? "").toLowerCase();
+    if (!["bashing", "lethal", "aggravated"].includes(type)) throw new Error("damage_type must be bashing, lethal or aggravated");
+    if (!Number.isInteger(damage) || damage < 1 || damage > 15) {
+      throw new Error("damage is the weapon's damage dice, 1-15 (punch = Strength, kick = Strength + 1, knife = Strength + 1, sword = Strength + 2, pistol = 4)");
+    }
+    if (target.type !== "PC" || !target.system?.attributes?.stamina) {
+      throw new Error(`${target.name} is a legacy "${target.type}" actor; resolve_attack supports PC actors only.`);
+    }
+    const check = this.checks.resolve({ tool: "resolve_attack", actor: attacker, attribute: "dexterity",
+      ability: ability || "Brawl", difficulty, bonus: 0 });
+    const soak = soakPool(target, type);
+    const self = this;
+    return {
+      summary: `${attacker.name} attacks ${target.name}${weapon ? ` with ${weapon}` : ""}: ${check.what} at difficulty ${check.difficulty}, ` +
+        `${damage} ${type} damage dice, ${target.name} soaks with ${soak.dice} ${soak.dice ? `dice (${soak.what})` : `(${soak.what})`}`,
+      async apply(undo) {
+        const rolled = await self.checks.roll(attacker, check.data);
+        undo.push(...rolled.undo);
+        const hit = self.checks.outcome({ successes: rolled.successes, dice: rolled.dice, data: check.data });
+        const out = { attack: `${check.what}: ${hit.outcome}`, attackDice: rolled.dice?.length ? rolled.dice : undefined, rule: check.rule };
+        if (hit.successes <= 0) return nonEmpty({ ...out, result: "miss: no damage" });
+
+        const pool = damage + hit.successes - 1;
+        const dmg = await rollD10s(pool, `${attacker.name}: ${type} damage (${damage} + ${hit.successes - 1} extra)`, attacker, undo);
+        const soaked = soak.dice ? await rollD10s(soak.dice, `${target.name}: soak (${soak.what})`, target, undo) : { successes: 0, dice: [] };
+        const net = Math.max(0, dmg.successes - soaked.successes);
+        Object.assign(out, { damageRoll: `${pool} dice: ${dmg.successes}`, soak: soak.dice ? `${soak.dice} dice: ${soaked.successes}` : soak.what });
+        if (!net) return nonEmpty({ ...out, result: `no damage gets through` });
+        const applied = await self.health(target, net, type).apply(undo);
+        return nonEmpty({ ...out, result: `${target.name} takes ${net} ${type}`, ...applied });
       },
     };
   },

@@ -1,6 +1,6 @@
 {
   "name": "ai-dm-bridge-mcp",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "MCP server that bridges AI models to Foundry VTT via the ai-dm-bridge module",
   "type": "module",
   "license": "PolyForm-Noncommercial-1.0.0",

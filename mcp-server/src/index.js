@@ -81,7 +81,7 @@ function callFoundry(tool, args, timeoutMs = TIMEOUT_MS) {
 
 /* ---------------- MCP tools ---------------- */
 
-const server = new McpServer({ name: "ai-dm-bridge", version: "0.11.0" }, {
+const server = new McpServer({ name: "ai-dm-bridge", version: "0.12.0" }, {
   instructions: "You are the Storyteller for a Foundry VTT game. Call get_world_info first: it has your standing " +
     "instructions (storytellerInstructions, follow them), the game system, the GM's campaign brief and a rules primer " +
     "where the game system has one. Never count dice or invent rules yourself; look rules up with get_rules.",
@@ -95,7 +95,7 @@ const TOOLSET = (process.env.BRIDGE_TOOLSET ?? "full").toLowerCase();
 const CORE_TOOLS = new Set([
   "get_world_info", "search_journals", "read_journal", "list_actors", "get_actor_summary",
   "get_combat_state", "get_recent_chat", "roll_dice", "get_player_requests", "get_npc_profile", "get_rules",
-  "post_chat", "roll_public", "roll_pool", "request_roll", "change_health", "adjust_resource", "write_journal", "undo_last_action",
+  "post_chat", "roll_public", "roll_pool", "request_roll", "resolve_attack", "deal_damage", "heal", "adjust_resource", "write_journal", "undo_last_action",
 ]);
 
 function tool(name, description, inputSchema, { write = false, timeoutMs } = {}) {
@@ -185,7 +185,7 @@ tool("get_recent_chat",
   { limit: z.number().int().min(1).max(50).optional().describe("How many recent messages (default 15)") });
 
 tool("roll_dice",
-  "Roll dice privately (not posted to chat), Foundry syntax like '1d20+5' or '4d6kh3'. With a difficulty the result comes back " +
+  "Roll dice privately (not posted to chat). Not for attacks: use resolve_attack. Foundry syntax like '1d20+5' or '4d6kh3'. With a difficulty the result comes back " +
   "scored by this game system's rules (World of Darkness: a d10 pool like '5d10' against 2-10; d20 systems: the DC). Don't count dice yourself.",
   {
     formula: z.string().describe("Dice formula, e.g. '5d10' or '1d20+5'"),
@@ -243,7 +243,7 @@ tool("post_chat",
   }, W);
 
 tool("request_roll",
-  "Ask a player to roll their own character's check. Posts a card in chat with a Roll button; the player rolls with the sheet's own roller. " +
+  "Ask a player to roll their own character's check (not an attack: use resolve_attack). Posts a card in chat with a Roll button; the player rolls with the sheet's own roller. " +
   "Prefer this over roll_pool for player characters. World of Darkness: attribute + ability (difficulty default 6). " +
   "Last Arc: the skill, Lore/Perform field, weapon skill or defence as ability (or an attribute), and always a DC as difficulty. " +
   "The result arrives later in get_player_requests under rollResults." + WRITE_NOTE,
@@ -259,7 +259,7 @@ tool("request_roll",
   }, W);
 
 tool("roll_public",
-  "Roll dice visibly in the Foundry chat (e.g. an NPC's attack). For a secret roll use roll_dice." + WRITE_NOTE,
+  "Roll dice visibly in the Foundry chat. Not for attacks: use resolve_attack. For a secret roll use roll_dice." + WRITE_NOTE,
   {
     formula: z.string().describe("Dice formula, e.g. '7d10' (with difficulty) or '1d20+4'"),
     difficulty: z.number().int().min(1).max(60).optional().describe("Scores the roll: WoD pool difficulty (2-10), or the DC of a d20 roll"),
@@ -269,7 +269,7 @@ tool("roll_public",
   }, W);
 
 tool("roll_pool",
-  "Roll a character's check now, the way their sheet does (its own penalties, training rules and chat card). Use request_roll instead " +
+  "Roll a character's check now (not an attack: use resolve_attack), the way their sheet does (its own penalties, training rules and chat card). Use request_roll instead " +
   "when a player should roll. World of Darkness: attribute + ability at a difficulty (default 6); returns successes / failure / botch. " +
   "Last Arc: the skill, Lore/Perform field, weapon skill or defence as ability (or an attribute) and a DC; returns the total and success or failure." + WRITE_NOTE,
   {
@@ -283,13 +283,35 @@ tool("roll_pool",
     label: z.string().optional().describe("What the roll is for, e.g. 'leaping the alley gap'"),
   }, W);
 
-tool("change_health",
-  "Apply damage (positive amount) or healing (negative amount) to an actor, by the game system's own rules. World of Darkness needs damage_type " +
-  "bashing/lethal/aggravated. Last Arc: damage before Damage Reduction, damage_type optional (fire, slashing...)." + WRITE_NOTE,
+tool("resolve_attack",
+  "One whole attack in one call: rolls the attack, the damage and the target's defence (Last Arc: Reflex, DR, Break Gauge; " +
+  "World of Darkness: soak), then applies the damage. Use this for every weapon, unarmed or natural attack instead of separate rolls. " +
+  "Last Arc: give weapon (or leave it out if the attacker has one equipped). World of Darkness: give ability, damage and damage_type." + WRITE_NOTE,
+  {
+    attacker: z.string().describe("Attacking actor name or ID"),
+    target: z.string().describe("Target actor name or ID"),
+    weapon: z.string().optional().describe("Weapon or natural attack name, e.g. 'Longsword' or 'Bite'"),
+    ability: z.string().optional().describe("WoD: Brawl (unarmed), Melee (hand weapons) or Firearms (guns). Default Brawl"),
+    damage: z.number().int().min(1).max(15).optional().describe("WoD: the weapon's damage dice, e.g. Strength for a punch, Strength + 2 for a sword, 4 for a pistol"),
+    damage_type: z.string().optional().describe("WoD: bashing, lethal or aggravated"),
+    difficulty: z.number().int().min(2).max(10).optional().describe("WoD: attack difficulty, default 6"),
+  }, W);
+
+tool("deal_damage",
+  "Apply damage that isn't a weapon attack (a fall, fire, a trap, a spell's damage roll) by the game system's own rules. " +
+  "For attacks use resolve_attack. To heal use heal." + WRITE_NOTE,
   {
     actor: z.string().describe("Actor name or ID"),
-    amount: z.number().int().describe("Damage is POSITIVE (2 = takes 2 damage). Negative only for healing."),
-    damage_type: z.string().optional().describe("WoD: bashing, lethal or aggravated. Last Arc: slashing, fire, ice... (optional)"),
+    amount: z.number().int().min(1).max(50).describe("How much damage, e.g. 3"),
+    damage_type: z.string().optional().describe("WoD: bashing, lethal or aggravated (required). Last Arc: slashing, fire, ice... (optional)"),
+  }, W);
+
+tool("heal",
+  "Heal an actor by the game system's own rules." + WRITE_NOTE,
+  {
+    actor: z.string().describe("Actor name or ID"),
+    amount: z.number().int().min(1).max(50).describe("How much to heal, e.g. 3"),
+    damage_type: z.string().optional().describe("WoD: which damage heals: bashing, lethal or aggravated (required)"),
   }, W);
 
 tool("adjust_resource",

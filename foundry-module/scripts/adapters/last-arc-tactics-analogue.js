@@ -13,7 +13,6 @@ const attrLabel = (k) => loc(`LASTARC.Attribute${cap(k)}`, k);
 const skillLabel = (k) => loc(`LASTARC.Skill${cap(k)}`, k);
 const weaponSkillLabel = (k) => loc(`LASTARC.WeaponSkill${cap(k)}`, k);
 const defenceLabel = (k) => loc(`LASTARC.Defence${cap(k)}`, k);
-const HINT = "A negative amount heals; damage is a positive amount";
 const signed = (n) => (n >= 0 ? `+${n}` : `${n}`);
 
 /** The difficulty ladder the AI picks a DC from (it must always give one). */
@@ -114,7 +113,7 @@ const RULES = {
   checks: () => [
     "A check is 1d20 + a modifier against a target number (DC) the GM sets. Meet or beat the DC to succeed.",
     DC_LADDER + ".",
-    "Kinds of check: an attribute (Str, Agi, Vit, Int, Mnd, Chr), a skill, a Lore/Perform field, a weapon skill, or a defence.",
+    "Kinds of check: an attribute (Str, Agi, Vit, Int, Mnd, Chr), a skill, a Lore/Perform field, or a defence. Attacks are not checks: use resolve_attack.",
     "The Break Gauge penalty applies to checks; the sheet adds it automatically.",
     "Never add the dice up yourself: request_roll (the player rolls) or roll_pool, with the check's name and a DC. The result comes back as the total and whether it beat the DC.",
   ],
@@ -134,7 +133,7 @@ const RULES = {
     "Damage is reduced by Damage Reduction (from armour) after resistances and weaknesses (resistance halves, weakness x1.5).",
     "Temporary HP is lost first and isn't raised by healing.",
     "A hit whose damage beats the Break Threshold raises the Break Gauge one step.",
-    "Apply damage and healing with change_health; it uses the system's own rules for all of this. Give damage_type when the attack has one (slashing, piercing, bludgeoning, fire, ice, lightning, earth, wind, light, dark, unaspected).",
+    "For a weapon or natural attack use resolve_attack: it rolls the hit, damage, DR and Break Gauge with the system's own rules in one step. For other damage use deal_damage, and heal for healing. Give damage_type when the attack has one (slashing, piercing, bludgeoning, fire, ice, lightning, earth, wind, light, dark, unaspected).",
   ],
   breakgauge: () => [
     "The Break Gauge runs from 0 to 5. Each step adds a penalty to checks and defences: 0, -1, -2, -5, -10, and at 5 the creature is Broken.",
@@ -142,7 +141,7 @@ const RULES = {
   ],
   resources: () => [
     "HP (hit points) and MP (mana points, spent on spells and technicks).",
-    "Spend or restore MP with adjust_resource (resource 'MP'). HP changes go through change_health.",
+    "Spend or restore MP with adjust_resource (resource 'MP'). HP changes go through deal_damage and heal.",
   ],
 };
 
@@ -222,6 +221,9 @@ export default {
         throw new Error("Last Arc has no bonus dice: situational bonuses are chosen in the roll dialog. Retry without bonus (adjust the DC instead if it's the task that's easier or harder).");
       }
       const c = findCheck(a, attribute, ability);
+      if (c.kind === "weaponSkill") {
+        throw new Error(`No roll was made. For an attack with ${c.what} call resolve_attack (attacker, target, weapon) instead: it rolls the hit and the damage and applies them in one step.`);
+      }
       const s = a.system;
       let rule;
       if (c.kind === "skill" && !s.skills[c.key]?.trained) rule = `${c.what} is untrained: the sheet decides whether it can be attempted.`;
@@ -267,7 +269,7 @@ export default {
     },
   },
 
-  /* ---- change_health: the system's own damage and healing ---- */
+  /* ---- deal_damage / heal: the system's own damage and healing ---- */
 
   health(a, amount, damageType) {
     const hp = a.system?.resources?.hp;
@@ -275,12 +277,7 @@ export default {
     const type = damageType ? String(damageType).toLowerCase() : null;
     const types = ["slashing", "piercing", "bludgeoning", "fire", "ice", "lightning", "earth", "wind", "light", "dark", "unaspected"];
     if (type && !types.includes(type)) throw new Error(`damage_type must be one of: ${types.join(", ")}`);
-    if (amount < 0 && type) {
-      throw new Error(`No change made. ${HINT}: for ${-amount} ${type} damage call change_health again with amount ${-amount}.`);
-    }
-    if (amount < 0 && hp.value >= hp.max) {
-      throw new Error(`No change possible: ${a.name} is at full HP (${hp.value}/${hp.max}). ${HINT} (${-amount}).`);
-    }
+    if (amount < 0 && hp.value >= hp.max) throw new Error(`No change possible: ${a.name} is already at full HP (${hp.value}/${hp.max}).`);
     const before = { "system.resources.hp.value": hp.value, "system.resources.hp.temp": hp.temp ?? 0,
       "system.breakGauge.value": a.system.breakGauge?.value ?? 0 };
     return {
@@ -303,12 +300,71 @@ export default {
     };
   },
 
+  /* ---- resolve_attack: the system's own attack (hit roll, damage, DR, Break Gauge) ---- */
+
+  attack(attacker, target, { weapon }) {
+    const weapons = attacker.items.filter((i) => ["weapon", "naturalAttack"].includes(i.type));
+    if (!weapons.length) throw new Error(`${attacker.name} has no weapons or natural attacks.`);
+    let item;
+    if (weapon) {
+      const n = norm(weapon);
+      item = weapons.find((i) => norm(i.name) === n) ?? weapons.find((i) => norm(i.name).includes(n));
+      if (!item) throw new Error(`${attacker.name} has no weapon "${weapon}". Available: ${weapons.map((i) => i.name).join(", ")}`);
+    } else {
+      const equipped = weapons.filter((i) => i.system?.equipped);
+      item = equipped.length === 1 ? equipped[0] : weapons.length === 1 ? weapons[0] : null;
+      if (!item) throw new Error(`Say which weapon ${attacker.name} uses. Available: ${weapons.map((i) => i.name).join(", ")}`);
+    }
+    if (typeof item.rollAttack !== "function") return null;
+    const token = target.getActiveTokens?.()[0];
+    if (!token) throw new Error(`${target.name} has no token on the current scene, so the attack can't target it.`);
+    const hp = target.system?.resources?.hp;
+    const before = { "system.resources.hp.value": hp?.value, "system.resources.hp.temp": hp?.temp ?? 0,
+      "system.breakGauge.value": target.system.breakGauge?.value ?? 0 };
+    return {
+      summary: `${attacker.name} attacks ${target.name} with ${item.name} (${target.name} HP ${hp?.value}/${hp?.max}, Reflex ${target.system.defences?.reflex?.total ?? "?"})`,
+      async apply(undo) {
+        undo.push({ op: "update", uuid: target.uuid, data: before });
+        const previous = [...game.user.targets];
+        const messages = [];
+        const hookId = Hooks.on("createChatMessage", (m) => messages.push(m));
+        let roll;
+        try {
+          token.setTarget(true, { releaseOthers: true, groupSelection: false });
+          roll = await item.rollAttack(null, { skipDialog: true });
+        } finally {
+          Hooks.off("createChatMessage", hookId);
+          token.setTarget(false, { releaseOthers: true, groupSelection: false });
+          for (const t of previous) t.setTarget(true, { releaseOthers: false, groupSelection: false });
+        }
+        for (const m of messages) undo.push({ op: "delete", uuid: m.uuid });
+        if (!roll) {
+          return { outcome: "not made", note: "The system refused the attack (out of actions, no ammo, wrong grip, Fight Defensively, or similar); its notification says why. Nothing was rolled." };
+        }
+        const now = target.system;
+        const hpNow = now?.resources?.hp;
+        const lost = (before["system.resources.hp.value"] ?? 0) - (hpNow?.value ?? 0);
+        const gauge = now?.breakGauge?.value ?? 0;
+        const log = messages.map((m) => truncate(stripHtml(`${m.flavor ?? ""} ${m.content ?? ""}`).replace(/\s+/g, " ").trim(), 300)).filter(Boolean);
+        return nonEmpty({
+          weapon: item.name,
+          attack: roll.total, natural: roll.dice?.[0]?.total,
+          targetReflex: target.system.defences?.reflex?.total,
+          hpLost: lost, hp: hpNow ? `${hpNow.value}/${hpNow.max}` : undefined,
+          breakGauge: gauge !== before["system.breakGauge.value"] ? `${before["system.breakGauge.value"]} → ${gauge}` : undefined,
+          chat: log.length ? log : undefined,
+          note: lost > 0 ? undefined : "No HP lost: a miss, a block, an immunity, or damage fully absorbed. The chat lines say which.",
+        });
+      },
+    };
+  },
+
   /* ---- adjust_resource: MP ---- */
 
   resource(a, resource, delta) {
     const mp = a.system?.resources?.mp;
     if (!/^(mp|mana|manapoints?)$/i.test(String(resource ?? "").replace(/\s/g, ""))) {
-      throw new Error(`Last Arc resources here: MP. (HP changes go through change_health.)`);
+      throw new Error(`Last Arc resources here: MP. (HP changes go through deal_damage and heal.)`);
     }
     if (!mp || !isNum(mp.value)) throw new Error(`${a.name} has no MP`);
     const after = Math.max(0, Math.min(mp.value + delta, mp.max ?? Infinity));
@@ -321,7 +377,7 @@ export default {
         if (after < before && typeof a.applyMpLoss === "function") await a.applyMpLoss(before - after);
         else if (after > before && typeof a.applyMpRecovery === "function") await a.applyMpRecovery(after - before);
         else await a.update({ "system.resources.mp.value": after });
-        const now = game.actors.get(a.id)?.system.resources.mp;
+        const now = a.system.resources.mp;
         return { resource: "MP", value: `${now?.value ?? after}/${now?.max ?? mp.max}` };
       },
     };

@@ -1,4 +1,4 @@
-# AI DM Bridge (v0.11)
+# AI DM Bridge (v0.12)
 
 ```
 AI client (LM Studio / Claude Desktop) ⇄ stdio ⇄ mcp-server ⇄ WebSocket :7777 ⇄ Foundry module (GM browser)
@@ -39,7 +39,8 @@ Levels 1–2 only read. Level 3 tools change the world, but only through the saf
 | `roll_public` | chat | Visible roll in chat; with a difficulty the WoD outcome is scored and shown |
 | `request_roll` | chat | **WoD PC actors:** posts a card asking the player to roll Attribute + Ability; they click Roll (or Roll + Willpower) and the result comes back to the AI |
 | `roll_pool` | chat (resources if spending Willpower) | **WoD PC actors:** Attribute + Ability at a difficulty via the system's own roller (wound penalty, specialty, botch, roll card). Optional bonus dice and Willpower |
-| `change_health` | health | Damage (+) / healing (−). WoD: bashing/lethal/aggravated; others: HP |
+| `resolve_attack` | health | A whole attack in one call: attack roll, damage, defence (Last Arc: Reflex/DR/Break Gauge through the system; WoD: soak), then applies it |
+| `deal_damage` / `heal` | health | Non-attack damage and healing, always positive amounts. WoD: bashing/lethal/aggravated; others: HP |
 | `adjust_resource` | resources | Spend/regain Willpower, Blood, Rage, Gnosis… (WoD) |
 | `set_condition` | conditions | Add/remove status effects |
 | `write_journal` | journal | Create or append journals, always in the **AI DM** folder. `[secret]…[/secret]` becomes a Secret block |

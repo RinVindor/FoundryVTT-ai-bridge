@@ -10,7 +10,7 @@
  */
 
 import { MODULE_ID, MAX_TEXT, isNum, loc, nonEmpty, stripHtml, truncate, esc, describeRoll, norm } from "./util.js";
-import { systemAdapter } from "./adapters/index.js";
+import { systemAdapter, generic } from "./adapters/index.js";
 
 let socket = null;
 let reconnectTimer = null;
@@ -585,6 +585,28 @@ function askGMDialog(title, detail, timeoutMs = 120000) {
  * Run a write through every safety check.
  * fn(undo) performs the change and pushes undo operations onto `undo`; returns a result object.
  */
+/** Attacks go through resolve_attack where the system supports it: a plain roll can't apply the damage. */
+function refuseAttackRoll(label) {
+  if (systemAdapter().attack === generic.attack) return;
+  if (/\b(attack|strike|stab|slash|swing|shoot|shot|punch|kick|bite|claw|lunge|thrust)/i.test(String(label ?? ""))) {
+    throw new Error("No roll was made. For an attack call resolve_attack (attacker, target, weapon) instead: it rolls the hit and the damage and applies them in one step.");
+  }
+}
+
+/** deal_damage and heal: a signed change through the system adapter (positive = damage). */
+async function changeHealth(actor, amount, damageType, tool) {
+  const a = requireActor(actor);
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 50) {
+    throw new Error("amount must be a whole number from 1 to 50");
+  }
+  const change = systemAdapter().health(a, amount, damageType);
+  if (!change) throw new Error(`Don't know where ${game.system.title} stores ${a.name}'s health. Tell the GM the change instead.`);
+  return runWrite("health", tool, change.summary, async (undo) => {
+    const result = await change.apply(undo);
+    return { actor: a.name, ...result, status: combatStatus(a) };
+  });
+}
+
 async function runWrite(category, tool, summary, fn, detail, { forceAsk = false } = {}) {
   const mode = game.settings.get(MODULE_ID, `perm_${category}`);
   if (mode === "off") {
@@ -850,6 +872,12 @@ function readBrief(limit = MAX_TEXT) {
 function requireActor(idOrName) {
   const a = findDoc(game.actors, idOrName);
   if (!a) throw new Error(`Actor not found: ${idOrName}`);
+  // An unlinked token keeps its own copy of the actor: changes on the map go to that copy, so use it
+  // when the actor has exactly one token on the current scene.
+  if (!a.prototypeToken?.actorLink) {
+    const tokens = canvas?.scene?.tokens?.filter((t) => t.actorId === a.id && !t.actorLink) ?? [];
+    if (tokens.length === 1 && tokens[0].actor) return tokens[0].actor;
+  }
   return a;
 }
 
@@ -911,6 +939,9 @@ function storytellerInstructions() {
     adapter.checks
       ? "For player characters use request_roll so the player rolls; use roll_pool only when the GM asks you to roll for them. For other rolls use roll_dice (secret) or roll_public (visible)."
       : "Use roll_dice for secret rolls and roll_public for rolls players should see.",
+    adapter.attack !== generic.attack
+      ? "For any attack call resolve_attack once: it rolls the attack, damage and defence and applies the result. Use deal_damage for other harm and heal for healing; amounts are always positive."
+      : "Apply harm with deal_damage and healing with heal; amounts are always positive.",
     "Before speaking as an NPC, call get_npc_profile and stay in their voice.",
     "When something changes in the story, update the game with the write tools, and keep a running \"Session Log\" with write_journal (append: true).",
     "Never say a change was made, or is waiting for approval, unless a tool result in this turn says so: call the tool again each time you are asked.",
@@ -1131,6 +1162,7 @@ const TOOLS = {
   },
 
   async roll_dice({ formula, label, difficulty, specialty = false }) {
+    refuseAttackRoll(label);
     ({ formula, difficulty } = prepareRoll(formula, difficulty));
     const roll = await new Roll(formula).evaluate();
     return { label, ...rolledResult(roll, difficulty, specialty),
@@ -1261,6 +1293,7 @@ const TOOLS = {
   },
 
   async roll_public({ formula, label, speaker, difficulty, specialty = false }) {
+    refuseAttackRoll(label);
     ({ formula, difficulty } = prepareRoll(formula, difficulty));
     const sp = speakerFor(speaker);
     const diff = isNum(difficulty) ? ` at difficulty ${difficulty}` : "";
@@ -1328,16 +1361,23 @@ const TOOLS = {
       }, rule, { forceAsk: !!check.needsRuling });
   },
 
-  async change_health({ actor, amount, damage_type }) {
-    const a = requireActor(actor);
-    if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 50) {
-      throw new Error("amount must be a non-zero whole number between -50 and 50 (positive = damage, negative = healing)");
-    }
-    const change = systemAdapter().health(a, amount, damage_type);
-    if (!change) throw new Error(`Don't know where ${game.system.title} stores ${a.name}'s health. Tell the GM the change instead.`);
-    return runWrite("health", "change_health", change.summary, async (undo) => {
-      const result = await change.apply(undo);
-      return { actor: a.name, ...result, status: combatStatus(game.actors.get(a.id)) };
+  async deal_damage({ actor, amount, damage_type }) {
+    return changeHealth(actor, amount, damage_type, "deal_damage");
+  },
+
+  async heal({ actor, amount, damage_type }) {
+    return changeHealth(actor, -amount, damage_type, "heal");
+  },
+
+  async resolve_attack({ attacker, target, weapon, ability, damage, damage_type, difficulty }) {
+    const a = requireActor(attacker);
+    const t = requireActor(target);
+    if (a.id === t.id) throw new Error("attacker and target must be different actors");
+    const attack = systemAdapter().attack(a, t, { weapon, ability, damage, damageType: damage_type, difficulty });
+    if (!attack) throw new Error(`resolve_attack isn't supported for ${game.system.title}. Roll the attack with roll_public and apply the result with deal_damage.`);
+    return runWrite("health", "resolve_attack", attack.summary, async (undo) => {
+      const result = await attack.apply(undo);
+      return { attacker: a.name, target: t.name, ...result, status: combatStatus(t) };
     });
   },
 
@@ -1370,7 +1410,7 @@ const TOOLS = {
       async (undo) => {
         await a.toggleStatusEffect(effect.id, { active: !!active });
         undo.push({ op: "status", uuid: a.uuid, status: effect.id, active: had });
-        return { actor: a.name, conditions: [...(game.actors.get(a.id).statuses ?? [])] };
+        return { actor: a.name, conditions: [...(a.statuses ?? [])] };
       });
   },
 

@@ -20,6 +20,8 @@
  *     buttons(actor), spendOption, roll(actor, data, option), outcome({ successes, dice, data, option })
  *   health(actor, amount, type) -> { summary, apply(undo) }, or null if unknown
  *   resource(actor, name, delta) -> { summary, apply(undo) }, or null if unsupported
+ *   attack(attacker, target, { weapon, ability, damage, damageType, difficulty }) -> { summary, apply(undo) },
+ *                               a whole attack in one step (resolve_attack), or null if unsupported
  */
 
 import { isNum, nonEmpty, stripHtml, truncate } from "../util.js";
@@ -98,8 +100,7 @@ export default {
     const before = hp.value;
     const after = Math.max(0, Math.min(before - amount, hp.max ?? Infinity));
     if (after === before) {
-      throw new Error(`No change possible: ${a.name} is at ${before}/${hp.max}` +
-        (amount < 0 ? `. ${"A negative amount heals; damage is a positive amount"} (${-amount}).` : ""));
+      throw new Error(`No change possible: ${a.name} is at ${before}/${hp.max}`);
     }
     return {
       summary: `${a.name} ${amount > 0 ? `takes ${before - after} damage` : `heals ${after - before}`} (HP ${before} → ${after})`,
@@ -112,4 +113,6 @@ export default {
   },
 
   resource: () => null,
+
+  attack: () => null,
 };
